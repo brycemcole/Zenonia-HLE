@@ -2,13 +2,13 @@
 set -eu
 
 if [ "$#" -ne 3 ]; then
-    echo "Usage: $0 path/to/touchHLE version output.dmg" >&2
+    echo "Usage: $0 path/to/touchHLE version output.zip" >&2
     exit 1
 fi
 
 BINARY_PATH="$1"
 VERSION="$2"
-OUTPUT_DMG="$3"
+OUTPUT_ARCHIVE="$3"
 PLIST_VERSION=${VERSION#v}
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
@@ -48,7 +48,7 @@ plutil -insert NSHighResolutionCapable -bool true "$APP_DIR/Contents/Info.plist"
 # internally consistent; users may still need Control-click > Open once.
 codesign --force --deep --sign - "$APP_DIR"
 
-mkdir -p "$(dirname -- "$OUTPUT_DMG")"
-rm -f "$OUTPUT_DMG"
-hdiutil create -quiet -volname "Zenonia HLE" -srcfolder "$STAGING_DIR" "$OUTPUT_DMG"
-echo "Created $OUTPUT_DMG"
+mkdir -p "$(dirname -- "$OUTPUT_ARCHIVE")"
+rm -f "$OUTPUT_ARCHIVE"
+ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$OUTPUT_ARCHIVE"
+echo "Created $OUTPUT_ARCHIVE"

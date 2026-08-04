@@ -7,15 +7,15 @@ Zenonia HLE app. It does not require Xcode or Rust.
 
 From the GitHub **Releases** page, download:
 
-- `macOS-arm64.dmg` for an Apple silicon Mac (M1 or newer); or
-- `macOS-x86_64.dmg` for an Intel Mac.
+- `macOS-arm64.zip` for an Apple silicon Mac (M1 or newer); or
+- `macOS-x86_64.zip` for an Intel Mac.
 
 To check, choose Apple menu → **About This Mac** and look for **Chip** or
 **Processor**.
 
 ## 2. Install Zenonia HLE
 
-Open the DMG and drag **Zenonia HLE** to Applications.
+Open the ZIP and drag **Zenonia HLE** to Applications.
 
 The community build is ad-hoc signed and is not notarized by Apple. On the
 first launch:

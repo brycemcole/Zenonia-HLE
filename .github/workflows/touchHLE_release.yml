@@ -44,18 +44,18 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release --target "${{ matrix.target }}"
 
-      - name: Package disk image
+      - name: Package app archive
         run: |
           BUILD_VERSION="${GITHUB_REF_NAME//\//-}"
           dev-scripts/make-zenonia-hle-macos.sh \
             "target/${{ matrix.target }}/release/touchHLE" \
             "${BUILD_VERSION}" \
-            "dist/Zenonia-HLE-${BUILD_VERSION}-macOS-${{ matrix.arch }}.dmg"
+            "dist/Zenonia-HLE-${BUILD_VERSION}-macOS-${{ matrix.arch }}.zip"
 
       - uses: actions/upload-artifact@v4
         with:
           name: Zenonia-HLE-macOS-${{ matrix.arch }}
-          path: dist/*.dmg
+          path: dist/*.zip
           if-no-files-found: error
 
   release:
@@ -75,7 +75,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/*.dmg \
+          gh release create "${GITHUB_REF_NAME}" dist/*.zip \
             --repo "${GITHUB_REPOSITORY}" \
             --title "Zenonia HLE ${GITHUB_REF_NAME}" \
             --generate-notes

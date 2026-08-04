@@ -15,9 +15,9 @@ obtained, decrypted copy of the game from your own library or device.
 
 ## Download and play on a Mac
 
-1. Open the repository's **Releases** page and download the DMG for your Mac:
+1. Open the repository's **Releases** page and download the ZIP for your Mac:
    `arm64` for Apple silicon or `x86_64` for an Intel Mac.
-2. Drag **Zenonia HLE** to Applications.
+2. Open the ZIP and drag **Zenonia HLE** to Applications.
 3. If macOS blocks the first launch, Control-click the app, choose **Open**, and
    confirm once. The community build is ad-hoc signed, not Apple-notarized.
 4. Put your decrypted Zenonia 3 `.ipa` in:

@@ -37,13 +37,13 @@ Run it from the repository root with:
 cargo run --locked --release
 ```
 
-## Create a DMG
+## Create a distributable app archive
 
 ```sh
 dev-scripts/make-zenonia-hle-macos.sh \
   target/release/touchHLE \
   local \
-  dist/Zenonia-HLE-local-macOS.dmg
+  dist/Zenonia-HLE-local-macOS.zip
 ```
 
 The package is ad-hoc signed. A public distribution signed with a Developer ID
