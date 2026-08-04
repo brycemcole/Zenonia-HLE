@@ -29,7 +29,7 @@ Remove custom options that disable composition or change the GLES backend. The
 supported Zenonia defaults are:
 
 ```text
---landscape-right --gles1=gles1_native --force-composition --print-fps
+--landscape-right --gles1=gles1_on_gl2 --force-composition --print-fps
 ```
 
 Attach `touchHLE_log.txt` to a bug report after removing private paths. State

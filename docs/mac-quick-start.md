@@ -48,7 +48,7 @@ Open Zenonia HLE. The app picker should list Zenonia 3. Select it to start.
 The fork applies the known-safe Zenonia defaults automatically:
 
 - landscape-right orientation;
-- native OpenGL ES 1 emulation;
+- OpenGL ES 1-on-desktop-GL2 emulation;
 - Core Animation composition; and
 - guest FPS logging.
 
