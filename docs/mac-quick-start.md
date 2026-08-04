@@ -47,10 +47,27 @@ Open Zenonia HLE. The app picker should list Zenonia 3. Select it to start.
 
 The fork applies the known-safe Zenonia defaults automatically:
 
-- landscape-right orientation;
+- upright landscape-left orientation on Mac;
 - OpenGL ES 1-on-desktop-GL2 emulation;
 - Core Animation composition; and
 - guest FPS logging.
+
+## Keyboard controls
+
+Zenonia HLE maps the Mac keyboard to Zenonia's on-screen controls:
+
+| Keys | Action |
+| --- | --- |
+| Arrow keys | Move, including diagonals |
+| `S` or Space | Main attack |
+| `Q` / `E` | Upper-left / upper-right skill |
+| `A` / `D` | Middle-left / middle-right skill |
+| `Z` / `X` | Lower-left / lower-right skill |
+| `1`–`6` | Bottom hotbar slots |
+| `R` | Secondary/change action |
+
+Keyboard touches can be held and combined, so movement and attacks work at the
+same time. Mouse/touch input remains available for menus and inventory screens.
 
 Use **Standard/Low graphics** first. High graphics is significantly more
 demanding and is still a performance target.

@@ -128,12 +128,94 @@ pub enum FingerId {
     Mouse,
     Touch(i64),
     VirtualCursor,
+    ZenoniaKeyboard(u8),
     ButtonToTouch(crate::options::Button),
     StickToTouch,
     DpadToTouch,
 }
 pub type Coords = (f32, f32);
 const MINIMUM_GUEST_TOUCH_HOLD: Duration = Duration::from_millis(50);
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+enum ZenoniaKeyboardAction {
+    MoveLeft,
+    MoveUp,
+    MoveRight,
+    MoveDown,
+    Attack,
+    SkillTopLeft,
+    SkillTopRight,
+    SkillMiddleLeft,
+    SkillMiddleRight,
+    SkillBottomLeft,
+    SkillBottomRight,
+    Hotbar(u8),
+    Secondary,
+}
+
+fn zenonia_keyboard_action(keycode: sdl2::keyboard::Keycode) -> Option<ZenoniaKeyboardAction> {
+    use sdl2::keyboard::Keycode;
+    match keycode {
+        Keycode::Left => Some(ZenoniaKeyboardAction::MoveLeft),
+        Keycode::Up => Some(ZenoniaKeyboardAction::MoveUp),
+        Keycode::Right => Some(ZenoniaKeyboardAction::MoveRight),
+        Keycode::Down => Some(ZenoniaKeyboardAction::MoveDown),
+        Keycode::S | Keycode::Space => Some(ZenoniaKeyboardAction::Attack),
+        Keycode::Q => Some(ZenoniaKeyboardAction::SkillTopLeft),
+        Keycode::E => Some(ZenoniaKeyboardAction::SkillTopRight),
+        Keycode::A => Some(ZenoniaKeyboardAction::SkillMiddleLeft),
+        Keycode::D => Some(ZenoniaKeyboardAction::SkillMiddleRight),
+        Keycode::Z => Some(ZenoniaKeyboardAction::SkillBottomLeft),
+        Keycode::X => Some(ZenoniaKeyboardAction::SkillBottomRight),
+        Keycode::Num1 | Keycode::Kp1 => Some(ZenoniaKeyboardAction::Hotbar(0)),
+        Keycode::Num2 | Keycode::Kp2 => Some(ZenoniaKeyboardAction::Hotbar(1)),
+        Keycode::Num3 | Keycode::Kp3 => Some(ZenoniaKeyboardAction::Hotbar(2)),
+        Keycode::Num4 | Keycode::Kp4 => Some(ZenoniaKeyboardAction::Hotbar(3)),
+        Keycode::Num5 | Keycode::Kp5 => Some(ZenoniaKeyboardAction::Hotbar(4)),
+        Keycode::Num6 | Keycode::Kp6 => Some(ZenoniaKeyboardAction::Hotbar(5)),
+        Keycode::R => Some(ZenoniaKeyboardAction::Secondary),
+        _ => None,
+    }
+}
+
+fn zenonia_action_id(action: ZenoniaKeyboardAction) -> u8 {
+    match action {
+        ZenoniaKeyboardAction::Attack => 0,
+        ZenoniaKeyboardAction::SkillTopLeft => 1,
+        ZenoniaKeyboardAction::SkillTopRight => 2,
+        ZenoniaKeyboardAction::SkillMiddleLeft => 3,
+        ZenoniaKeyboardAction::SkillMiddleRight => 4,
+        ZenoniaKeyboardAction::SkillBottomLeft => 5,
+        ZenoniaKeyboardAction::SkillBottomRight => 6,
+        ZenoniaKeyboardAction::Hotbar(slot) => 7 + slot,
+        ZenoniaKeyboardAction::Secondary => 13,
+        ZenoniaKeyboardAction::MoveLeft
+        | ZenoniaKeyboardAction::MoveUp
+        | ZenoniaKeyboardAction::MoveRight
+        | ZenoniaKeyboardAction::MoveDown => 14,
+    }
+}
+
+fn zenonia_action_coords(action: ZenoniaKeyboardAction) -> Coords {
+    match action {
+        ZenoniaKeyboardAction::Attack => (448.0, 205.0),
+        ZenoniaKeyboardAction::SkillTopLeft => (426.0, 155.0),
+        ZenoniaKeyboardAction::SkillTopRight => (446.0, 155.0),
+        ZenoniaKeyboardAction::SkillMiddleLeft => (426.0, 199.0),
+        ZenoniaKeyboardAction::SkillMiddleRight => (446.0, 199.0),
+        ZenoniaKeyboardAction::SkillBottomLeft => (426.0, 222.0),
+        ZenoniaKeyboardAction::SkillBottomRight => (446.0, 222.0),
+        ZenoniaKeyboardAction::Hotbar(slot) => {
+            const HOTBAR_X: [f32; 6] = [177.0, 216.0, 256.0, 296.0, 336.0, 379.0];
+            (HOTBAR_X[slot as usize], 304.0)
+        }
+        ZenoniaKeyboardAction::Secondary => (448.0, 280.0),
+        ZenoniaKeyboardAction::MoveLeft
+        | ZenoniaKeyboardAction::MoveUp
+        | ZenoniaKeyboardAction::MoveRight
+        | ZenoniaKeyboardAction::MoveDown => unreachable!(),
+    }
+}
 
 fn touch_up_is_due(
     current_batch: u64,
@@ -312,6 +394,7 @@ pub struct Window {
     controller_ctx: sdl2::GameControllerSubsystem,
     controllers: Vec<sdl2::controller::GameController>,
     dpad_state: DpadState,
+    zenonia_keyboard_dpad_state: DpadState,
     stick_active: bool,
     _sensor_ctx: sdl2::SensorSubsystem,
     accelerometer: Option<sdl2::sensor::Sensor>,
@@ -524,6 +607,13 @@ impl Window {
             controller_ctx,
             controllers: Vec::new(),
             dpad_state: DpadState {
+                left: false,
+                right: false,
+                up: false,
+                down: false,
+                active: false,
+            },
+            zenonia_keyboard_dpad_state: DpadState {
                 left: false,
                 right: false,
                 up: false,
@@ -1099,6 +1189,81 @@ impl Window {
                         coords,
                     )])));
                     Event::TouchesDown(HashMap::from([(FingerId::VirtualCursor, coords)]))
+                }
+                E::KeyDown {
+                    keycode: Some(keycode),
+                    repeat: false,
+                    ..
+                }
+                | E::KeyUp {
+                    keycode: Some(keycode),
+                    repeat: false,
+                    ..
+                } if options.zenonia_keyboard_controls
+                    && zenonia_keyboard_action(keycode).is_some() =>
+                {
+                    let action = zenonia_keyboard_action(keycode).unwrap();
+                    let pressed = matches!(event, E::KeyDown { .. });
+                    match action {
+                        ZenoniaKeyboardAction::MoveLeft
+                        | ZenoniaKeyboardAction::MoveUp
+                        | ZenoniaKeyboardAction::MoveRight
+                        | ZenoniaKeyboardAction::MoveDown => {
+                            let state = &mut self.zenonia_keyboard_dpad_state;
+                            match action {
+                                ZenoniaKeyboardAction::MoveLeft => state.left = pressed,
+                                ZenoniaKeyboardAction::MoveUp => state.up = pressed,
+                                ZenoniaKeyboardAction::MoveRight => state.right = pressed,
+                                ZenoniaKeyboardAction::MoveDown => state.down = pressed,
+                                _ => unreachable!(),
+                            }
+                            let dx = state.right as i8 - state.left as i8;
+                            let dy = state.down as i8 - state.up as i8;
+                            let any_held = dx != 0 || dy != 0;
+                            let coords = (72.0 + dx as f32 * 36.0, 244.0 + dy as f32 * 36.0);
+                            echo!(
+                                "Zenonia keyboard {:?} {} at {:?}.",
+                                action,
+                                if pressed { "pressed" } else { "released" },
+                                coords
+                            );
+                            if !state.active && any_held {
+                                state.active = true;
+                                Event::TouchesDown(HashMap::from([(
+                                    FingerId::ZenoniaKeyboard(14),
+                                    coords,
+                                )]))
+                            } else if state.active && any_held {
+                                Event::TouchesMove(HashMap::from([(
+                                    FingerId::ZenoniaKeyboard(14),
+                                    coords,
+                                )]))
+                            } else if state.active {
+                                state.active = false;
+                                Event::TouchesUp(HashMap::from([(
+                                    FingerId::ZenoniaKeyboard(14),
+                                    coords,
+                                )]))
+                            } else {
+                                continue;
+                            }
+                        }
+                        _ => {
+                            let finger = FingerId::ZenoniaKeyboard(zenonia_action_id(action));
+                            let coords = zenonia_action_coords(action);
+                            echo!(
+                                "Zenonia keyboard {:?} {} at {:?}.",
+                                action,
+                                if pressed { "pressed" } else { "released" },
+                                coords
+                            );
+                            if pressed {
+                                Event::TouchesDown(HashMap::from([(finger, coords)]))
+                            } else {
+                                Event::TouchesUp(HashMap::from([(finger, coords)]))
+                            }
+                        }
+                    }
                 }
                 E::KeyDown {
                     keycode: Some(sdl2::keyboard::Keycode::F12),
@@ -1969,5 +2134,26 @@ mod tests {
         assert!(!touch_up_is_due(7, now + Duration::from_millis(100), down));
         assert!(!touch_up_is_due(8, now + Duration::from_millis(49), down));
         assert!(touch_up_is_due(8, now + Duration::from_millis(50), down));
+    }
+
+    #[test]
+    fn zenonia_keyboard_profile_maps_combat_and_hotbar() {
+        use sdl2::keyboard::Keycode;
+        assert_eq!(
+            zenonia_keyboard_action(Keycode::S),
+            Some(ZenoniaKeyboardAction::Attack)
+        );
+        assert_eq!(
+            zenonia_keyboard_action(Keycode::Left),
+            Some(ZenoniaKeyboardAction::MoveLeft)
+        );
+        assert_eq!(
+            zenonia_keyboard_action(Keycode::Num6),
+            Some(ZenoniaKeyboardAction::Hotbar(5))
+        );
+        assert_eq!(
+            zenonia_action_coords(ZenoniaKeyboardAction::Hotbar(5)),
+            (379.0, 304.0)
+        );
     }
 }

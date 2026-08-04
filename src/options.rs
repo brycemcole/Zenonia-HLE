@@ -61,6 +61,8 @@ pub struct Options {
     /// Allow Zenonia 3 to present its native EAGL surface without the
     /// compositor once a rendered game frame has been observed.
     pub zenonia_native_fast_path: bool,
+    /// Map a Mac keyboard to Zenonia 3's fixed 480x320 touch controls.
+    pub zenonia_keyboard_controls: bool,
     pub network_access: bool,
     pub popup_errors: bool,
     pub dumping_options: DumpingOptions,
@@ -96,6 +98,7 @@ impl Default for Options {
             force_composition: false,
             zenonia_frame_timer_ms: None,
             zenonia_native_fast_path: false,
+            zenonia_keyboard_controls: false,
             network_access: false,
             popup_errors: true,
             dumping_options: Default::default(),
@@ -258,6 +261,8 @@ impl Options {
             self.zenonia_frame_timer_ms = Some(milliseconds);
         } else if arg == "--zenonia-native-fast-path" {
             self.zenonia_native_fast_path = true;
+        } else if arg == "--zenonia-keyboard-controls" {
+            self.zenonia_keyboard_controls = true;
         } else if arg == "--allow-network-access" {
             self.network_access = true;
         } else if arg == "--no-error-popup" {
