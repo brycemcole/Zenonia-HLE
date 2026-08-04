@@ -6,9 +6,20 @@
 //! `CAEAGLLayer`.
 
 use super::ca_layer::CALayerHostObject;
-use crate::frameworks::core_graphics::{CGPoint, CGRect};
-use crate::objc::{id, msg, msg_class, nil, objc_classes, Class, ClassExports};
+use crate::frameworks::core_graphics::{cg_image, CGPoint, CGRect, CGSize};
+use crate::objc::{id, msg, msg_class, nil, objc_classes, Class, ClassExports, ObjC};
 use crate::Environment;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ZENONIA_FAST_PATH_READY: AtomicBool = AtomicBool::new(false);
+
+pub fn mark_zenonia_fast_path_ready() {
+    ZENONIA_FAST_PATH_READY.store(true, Ordering::Release);
+}
+
+fn zenonia_fast_path_ready() -> bool {
+    ZENONIA_FAST_PATH_READY.load(Ordering::Acquire)
+}
 
 pub const CLASSES: ClassExports = objc_classes! {
 
@@ -31,6 +42,43 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+/// Returns whether a layer subtree has any state that can contribute pixels
+/// to composition. An opaque layer with no contents is still empty; UIKit
+/// creates those as structural containers around the actual drawable.
+fn layer_tree_has_visible_content(objc: &ObjC, layer: id) -> bool {
+    let (hidden, opacity, has_content, sublayers) = {
+        let host_obj = objc.borrow::<CALayerHostObject>(layer);
+        let image_has_content = host_obj.contents != nil
+            && cg_image::borrow_image(objc, host_obj.contents)
+                .pixels()
+                .chunks_exact(4)
+                .any(|pixel| pixel[3] != 0);
+        let presented_pixels_have_content = host_obj
+            .presented_pixels
+            .as_ref()
+            .is_some_and(|(pixels, _, _)| pixels.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        (
+            host_obj.hidden,
+            host_obj.opacity,
+            host_obj
+                .background_color
+                .as_ref()
+                .is_some_and(|color| color.a > 0.0)
+                || image_has_content
+                || presented_pixels_have_content,
+            host_obj.sublayers.clone(),
+        )
+    };
+
+    if hidden || opacity <= 0.0 {
+        return false;
+    }
+    has_content
+        || sublayers
+            .into_iter()
+            .any(|sublayer| layer_tree_has_visible_content(objc, sublayer))
+}
 
 /// If there is an opaque `CAEAGLLayer` that covers the entire screen, this
 /// returns a pointer to it. Otherwise, it returns [nil].
@@ -67,6 +115,12 @@ pub fn find_fullscreen_eagl_layer(env: &mut Environment) -> id {
     };
 
     let mut layer: id = msg![env; top_window layer];
+    let mut parent_size = screen_bounds.size;
+
+    let close = |left: f32, right: f32| (left - right).abs() <= 0.001;
+    let size_matches = |left: CGSize, right: CGSize| {
+        close(left.width, right.width) && close(left.height, right.height)
+    };
 
     // Descend through the hierarchy, looking only at the last layer in each
     // list of children, since that should be the one on top.
@@ -74,26 +128,72 @@ pub fn find_fullscreen_eagl_layer(env: &mut Environment) -> id {
     loop {
         assert!(layer != nil);
 
-        let layer_host_obj: &CALayerHostObject = env.objc.borrow(layer);
+        // Own a snapshot so class checks and sibling inspection can borrow the
+        // Objective-C runtime again without holding a host-object reference.
+        let layer_host_obj: CALayerHostObject = env.objc.borrow::<CALayerHostObject>(layer).clone();
 
-        // This is stricter than it should be. In theory we should accumulate
-        // the transforms and handle different anchor points etc, but real apps
-        // probably only use this common case.
-        if layer_host_obj.bounds.size != screen_bounds.size
+        let transform = layer_host_obj.affine_transform;
+        let identity_fullscreen =
+            transform.is_identity() && size_matches(layer_host_obj.bounds.size, parent_size);
+        let quarter_turn = close(transform.a, 0.0)
+            && close(transform.d, 0.0)
+            && close(transform.tx, 0.0)
+            && close(transform.ty, 0.0)
+            && ((close(transform.b, 1.0) && close(transform.c, -1.0))
+                || (close(transform.b, -1.0) && close(transform.c, 1.0)));
+        let rotated_fullscreen = quarter_turn
+            && close(layer_host_obj.bounds.size.width, parent_size.height)
+            && close(layer_host_obj.bounds.size.height, parent_size.width);
+
+        // Legacy landscape apps commonly rotate a 480x320 window layer into a
+        // portrait 320x480 screen coordinate space. That is still a true
+        // fullscreen layer and can use the direct EAGL presentation path. Keep
+        // carrying the current layer's untransformed bounds for its children.
+        if (!identity_fullscreen && !rotated_fullscreen)
             || layer_host_obj.bounds.origin != (CGPoint { x: 0.0, y: 0.0 })
             || layer_host_obj.anchor_point != (CGPoint { x: 0.5, y: 0.5 })
-            || layer_host_obj.position
-                != (CGPoint {
-                    x: screen_bounds.size.width / 2.0,
-                    y: screen_bounds.size.height / 2.0,
-                })
+            || !close(layer_host_obj.position.x, parent_size.width / 2.0)
+            || !close(layer_host_obj.position.y, parent_size.height / 2.0)
             || layer_host_obj.hidden
             || layer_host_obj.opacity != 1.0
-            // TODO: support affine transforms that result in a full-screen
-            //       layer (typical example is 90° rotation).
-            || !layer_host_obj.affine_transform.is_identity()
         {
             return nil;
+        }
+
+        parent_size = layer_host_obj.bounds.size;
+
+        // UIKit can put an empty structural/interaction overlay after the
+        // drawable. The old last-child walk treated that overlay as the
+        // fullscreen leaf and forced the expensive readback compositor. If a
+        // direct child is the real CAEAGLLayer, accept it when every sibling
+        // above it is demonstrably empty.
+        let ca_eagl_layer_class: Class = msg_class![env; CAEAGLLayer class];
+        let child_ids = layer_host_obj.sublayers.clone();
+        if let Some(candidate_index) = child_ids
+            .iter()
+            .position(|&child| msg![env; child isKindOfClass:ca_eagl_layer_class])
+        {
+            let candidate = child_ids[candidate_index];
+            let candidate_obj = env.objc.borrow::<CALayerHostObject>(candidate);
+            let candidate_transform = candidate_obj.affine_transform;
+            let candidate_fullscreen = candidate_transform.is_identity()
+                && size_matches(candidate_obj.bounds.size, parent_size)
+                && candidate_obj.bounds.origin == (CGPoint { x: 0.0, y: 0.0 })
+                && candidate_obj.anchor_point == (CGPoint { x: 0.5, y: 0.5 })
+                && close(candidate_obj.position.x, parent_size.width / 2.0)
+                && close(candidate_obj.position.y, parent_size.height / 2.0)
+                && !candidate_obj.hidden
+                && candidate_obj.opacity == 1.0;
+            let later_sibling_has_content = child_ids[candidate_index + 1..]
+                .iter()
+                .copied()
+                .any(|sibling| layer_tree_has_visible_content(&env.objc, sibling));
+            let try_sibling_fast_path =
+                env.options.zenonia_native_fast_path && zenonia_fast_path_ready();
+
+            if candidate_fullscreen && (!later_sibling_has_content || try_sibling_fast_path) {
+                return candidate;
+            }
         }
 
         if let Some(&next) = layer_host_obj.sublayers.last() {
@@ -103,12 +203,14 @@ pub fn find_fullscreen_eagl_layer(env: &mut Environment) -> id {
         }
     }
 
-    if !env.objc.borrow::<CALayerHostObject>(layer).opaque {
-        return nil;
-    }
-
+    // CAEAGLLayer itself defaults to transparent in touchHLE, but a
+    // fullscreen renderbuffer still supplies the complete frame. The
+    // fullscreen geometry checks above ensure that no other visible layer can
+    // contribute pixels, so do not force this path through CPU readback just
+    // because the leaf did not explicitly set opaque.
     let ca_eagl_layer_class: Class = msg_class![env; CAEAGLLayer class];
-    if !msg![env; layer isKindOfClass:ca_eagl_layer_class] {
+    let is_ca_eagl_layer: bool = msg![env; layer isKindOfClass:ca_eagl_layer_class];
+    if !is_ca_eagl_layer {
         return nil;
     }
 

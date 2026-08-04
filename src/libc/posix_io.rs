@@ -36,7 +36,16 @@ impl State {
     }
 
     pub(crate) fn is_fd_open(&mut self, fd: FileDescriptor) -> bool {
-        self.files.get(fd_to_file_idx(fd)).is_some()
+        if matches!(fd, STDIN_FILENO | STDOUT_FILENO | STDERR_FILENO) {
+            return true;
+        }
+        if fd < NORMAL_FILENO_BASE {
+            return false;
+        }
+        self.files
+            .get(fd_to_file_idx(fd))
+            .and_then(Option::as_ref)
+            .is_some()
     }
 }
 
@@ -86,6 +95,8 @@ pub const O_EXCL: OpenFlag = 0x800;
 pub type FileControlCommand = i32;
 const F_GETFD: FileControlCommand = 1;
 const F_SETFD: FileControlCommand = 2;
+const F_GETFL: FileControlCommand = 3;
+const F_SETFL: FileControlCommand = 4;
 const F_GETLK: FileControlCommand = 7;
 const F_SETLK: FileControlCommand = 8;
 const F_RDADVISE: FileControlCommand = 44;
@@ -197,6 +208,13 @@ pub fn open_direct(env: &mut Environment, path: ConstPtr<u8>, flags: i32) -> Fil
             return -1;
         }
     };
+    if std::env::var_os("TOUCHHLE_TRACE_GAME_FILES").is_some()
+        && (path_string.contains("/menu/")
+            || path_string.ends_with(".pzx")
+            || path_string.contains("ui_menu"))
+    {
+        echo!("TOUCHHLE_GAME_FILE={path_string}");
+    }
     // TODO: symlinks don't exist in the FS yet, so we can't "not follow" them.
     if flags & O_NOFOLLOW != 0 {
         log!("Ignoring O_NOFOLLOW when opening {:?}", path_string);
@@ -742,14 +760,7 @@ fn fcntl(
     // TODO: handle errno properly
     set_errno(env, 0);
 
-    if fd >= NORMAL_FILENO_BASE
-        && env
-            .libc_state
-            .posix_io
-            .files
-            .get(fd_to_file_idx(fd))
-            .is_none()
-    {
+    if !env.libc_state.posix_io.is_fd_open(fd) {
         set_errno(env, EBADF);
         return -1;
     }
@@ -778,6 +789,27 @@ fn fcntl(
             }
             let file = env.libc_state.posix_io.file_for_fd(fd).unwrap();
             file.flags = flags;
+        }
+        F_GETFL => {
+            // Host sockets are already non-blocking internally. Report the
+            // guest-visible status flags without exposing that implementation
+            // detail; legacy apps commonly use this before F_SETFL.
+            if is_socket(env, fd) {
+                return 0;
+            }
+            let file = env.libc_state.posix_io.file_for_fd(fd).unwrap();
+            return file.flags;
+        }
+        F_SETFL => {
+            let flags: i32 = args.start().next(env);
+            if is_socket(env, fd) {
+                // SocketHostObject uses non-blocking host sockets regardless;
+                // accepting O_NONBLOCK preserves Darwin guest semantics.
+                assert_eq!(flags & !O_NONBLOCK, 0);
+            } else {
+                let file = env.libc_state.posix_io.file_for_fd(fd).unwrap();
+                file.flags = flags;
+            }
         }
         F_GETLK => {
             let lock_ptr: MutPtr<flock> = args.start().next(env);
@@ -886,7 +918,7 @@ fn fsync(env: &mut Environment, fd: FileDescriptor) -> i32 {
     }
 }
 
-fn ftruncate(env: &mut Environment, fd: FileDescriptor, len: off_t) -> i32 {
+pub fn ftruncate(env: &mut Environment, fd: FileDescriptor, len: off_t) -> i32 {
     // TODO: handle errno properly
     set_errno(env, 0);
 
@@ -972,15 +1004,19 @@ pub fn find_or_create_socket(env: &mut Environment) -> FileDescriptor {
 
 /// Helper function for socket check, not part of API
 pub fn is_socket(env: &mut Environment, fd: FileDescriptor) -> bool {
-    let guest_file = &env
+    if fd < NORMAL_FILENO_BASE {
+        return false;
+    }
+    let Some(guest_file) = env
         .libc_state
         .posix_io
         .files
         .get(fd_to_file_idx(fd))
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .file;
+        .and_then(Option::as_ref)
+        .map(|file| &file.file)
+    else {
+        return false;
+    };
     matches!(guest_file, GuestFile::Socket)
 }
 

@@ -15,6 +15,28 @@ pub fn main() {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let package_root = Path::new(env!("CARGO_MANIFEST_DIR"));
 
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+        for framework in [
+            "AudioToolbox",
+            "AVFoundation",
+            "CoreAudio",
+            "CoreBluetooth",
+            "CoreFoundation",
+            "CoreGraphics",
+            "CoreHaptics",
+            "CoreMotion",
+            "Foundation",
+            "GameController",
+            "Metal",
+            "OpenGLES",
+            "QuartzCore",
+            "UIKit",
+        ] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rustc-link-lib=objc");
+    }
+
     // Generate a list of dependencies with license and author information.
     // This is used in license.rs
 

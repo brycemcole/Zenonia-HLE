@@ -218,6 +218,11 @@ pub const CLASSES: ClassExports = objc_classes! {
     this
 }
 
+- (())setFrame:(CGRect)frame {
+    () = msg_super![env; this setFrame:frame];
+    () = msg![env; this layoutSubviews];
+}
+
 - (())dealloc {
     let UIButtonHostObject {
         superclass: _,
@@ -251,12 +256,19 @@ pub const CLASSES: ClassExports = objc_classes! {
 
 - (())layoutSubviews {
     let label = env.objc.borrow_mut::<UIButtonHostObject>(this).title_label;
+    let image_view = env.objc.borrow_mut::<UIButtonHostObject>(this).image_view;
     let background_image_view = env.objc.borrow_mut::<UIButtonHostObject>(this).background_image_view;
     let bounds: CGRect = msg![env; this bounds];
 
     () = msg![env; background_image_view setFrame:bounds];
     () = msg![env; label setFrame:bounds];
-    // TODO: layout for image
+    // A custom UIButton's foreground image view is created with a zero-sized
+    // frame. Old games such as Zenonia 3 use setImage:forState: and make the
+    // button itself exactly the size of the sprite, so leaving this view at
+    // 0x0 makes every menu control logically active but completely invisible.
+    // Filling the bounds also matches the behavior already used for the
+    // background image view and keeps state changes on the same layer.
+    () = msg![env; image_view setFrame:bounds];
 
 }
 
@@ -380,6 +392,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         release(env, old);
     }
     update(env, this);
+    () = msg![env; this layoutSubviews];
 }
 
 // TODO: actions, etc

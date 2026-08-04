@@ -5,8 +5,30 @@
  */
 
 use crate::dyld::{ConstantExports, FunctionExports, HostConstant};
+use crate::frameworks::foundation::ns_string;
 use crate::mem::MutVoidPtr;
+use crate::objc::{id, objc_classes, ClassExports};
 use crate::{export_c_func, Environment};
+
+pub const CLASSES: ClassExports = objc_classes! {
+
+(env, _this, _cmd);
+
+@implementation NSException: NSObject
+
++ (())raise:(id)name format:(id)format, ...args {
+    let name = ns_string::to_rust_string(env, name).into_owned();
+    let reason = ns_string::with_format(env, format, args.start());
+    log!(
+        "Compatibility: ignoring NSException raise for old app: name={:?}, reason={:?}",
+        name,
+        reason,
+    );
+}
+
+@end
+
+};
 
 // All constants are NSExceptionName
 pub const CONSTANTS: ConstantExports = &[

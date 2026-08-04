@@ -21,9 +21,17 @@ const EAI_FAIL: i32 = 4;
 #[allow(non_camel_case_types)]
 pub type socklen_t = u32;
 
-// TODO: struct definition
 #[allow(non_camel_case_types)]
-struct hostent {}
+#[derive(Copy, Clone)]
+#[repr(C, packed)]
+struct hostent {
+    h_name: MutPtr<u8>,
+    h_aliases: MutPtr<MutPtr<u8>>,
+    h_addrtype: i32,
+    h_length: i32,
+    h_addr_list: MutPtr<MutPtr<u8>>,
+}
+unsafe impl SafeRead for hostent {}
 
 #[derive(Copy, Clone, Debug)]
 #[repr(C, packed)]
@@ -100,13 +108,55 @@ fn freeaddrinfo(env: &mut Environment, addrinfo: MutPtr<addrinfo>) {
 }
 
 fn gethostbyname(env: &mut Environment, name: ConstPtr<u8>) -> MutPtr<hostent> {
-    log!(
-        "TODO: gethostbyname({:?} \"{}\") => NULL",
+    let name_string = env.mem.cstr_at_utf8(name).unwrap().to_owned();
+    let Ok(ip) = name_string.parse::<std::net::Ipv4Addr>() else {
+        if !env.options.network_access {
+            log_dbg!(
+                "Network access is disabled, gethostbyname({:?} \"{}\") => NULL",
+                name,
+                name_string
+            );
+            return Ptr::null();
+        }
+        log!(
+            "TODO: DNS lookup in gethostbyname({:?} \"{}\") => NULL",
+            name,
+            name_string
+        );
+        return Ptr::null();
+    };
+
+    /* A dotted-quad address requires no network lookup. Old games commonly
+     * pass their server IP through gethostbyname() and then dereference the
+     * result even when their socket is already offline. Return the normal
+     * hostent for numeric addresses so their connection failure stays
+     * recoverable instead of becoming a null-pointer crash. */
+
+    let canonical_name = env.mem.alloc_and_write_cstr(name_string.as_bytes());
+    let aliases: MutPtr<MutPtr<u8>> = env.mem.calloc(guest_size_of::<MutPtr<u8>>()).cast();
+    let address: MutPtr<u8> = env.mem.alloc(4).cast();
+    for (idx, octet) in ip.octets().into_iter().enumerate() {
+        env.mem.write(address + idx as u32, octet);
+    }
+    let addresses: MutPtr<MutPtr<u8>> = env.mem.calloc(2 * guest_size_of::<MutPtr<u8>>()).cast();
+    env.mem.write(addresses, address);
+
+    let result = env.mem.alloc_and_write(hostent {
+        h_name: canonical_name,
+        h_aliases: aliases,
+        h_addrtype: AF_INET,
+        h_length: 4,
+        h_addr_list: addresses,
+    });
+    log_dbg!(
+        "gethostbyname({:?} \"{}\") => {:?}",
         name,
-        env.mem.cstr_at_utf8(name).unwrap()
+        name_string,
+        result
     );
+    return result;
+
     // TODO: set h_errno
-    Ptr::null()
 }
 
 fn gethostent(_env: &mut Environment) -> MutPtr<hostent> {

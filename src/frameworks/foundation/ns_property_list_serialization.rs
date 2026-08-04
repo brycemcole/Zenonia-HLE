@@ -39,15 +39,42 @@ pub const CLASSES: ClassExports = objc_classes! {
 @implementation NSPropertyListSerialization: NSObject
 
 + (id)dataFromPropertyList:(id)plist
-                    format:(NSPropertyListFormat)format
+                format:(NSPropertyListFormat)format
                 errorDescription:(MutPtr<id>)error_string { // NSString **
-    assert_eq!(format, NSPropertyListBinaryFormat_v1_0); // TODO
-    assert!(error_string.is_null()); // TODO
+    // `errorDescription:` is an optional out parameter.  Zenonia passes a
+    // real pointer here while saving its state during a background/exit
+    // transition; asserting that it is null turns an otherwise valid save
+    // into a host panic.
+    if !error_string.is_null() {
+        env.mem.write(error_string, nil);
+    }
 
     let value = serialize_plist(env, plist);
     log_dbg!("dataFromPropertyList value {:?}", value);
     let mut buf = Vec::new();
-    value.to_writer_binary(&mut buf).unwrap();
+    let write_result = match format {
+        NSPropertyListXMLFormat_v1_0 => value.to_writer_xml(&mut buf),
+        NSPropertyListBinaryFormat_v1_0 => value.to_writer_binary(&mut buf),
+        _ => {
+            if !error_string.is_null() {
+                let error_message = ns_string::from_rust_string(
+                    env,
+                    format!("Unsupported NSPropertyListFormat {format}"),
+                );
+                env.mem.write(error_string, error_message);
+                autorelease(env, error_message);
+            }
+            return nil;
+        }
+    };
+    if let Err(error) = write_result {
+        if !error_string.is_null() {
+            let error_message = ns_string::from_rust_string(env, error.to_string());
+            env.mem.write(error_string, error_message);
+            autorelease(env, error_message);
+        }
+        return nil;
+    }
     let len: u32 = buf.len().try_into().unwrap();
     log_dbg!("dataFromPropertyList buf len {}", len);
     let ptr = env.mem.alloc(len);

@@ -53,7 +53,9 @@ fn main() {
     // Allow providing Boost manually regardless of what platform we're on
     // (or whether the target platform was detected correctly…)
     if boost_path.is_dir() {
-        build.define("Boost_INCLUDE_DIR", boost_path);
+        build.define("Boost_INCLUDE_DIR", &boost_path);
+    } else if let Ok(boost_include) = env::var("TOUCHHLE_BOOST_INCLUDE") {
+        build.define("Boost_INCLUDE_DIR", boost_include);
     }
     // Prevent CMake from using macOS-only linker commands when cross-compiling
     // for Android.
@@ -125,11 +127,22 @@ fn main() {
     //rerun_if_changed(&dynarmic_root);
     rerun_if_changed(&workspace_root.join(".git/modules/dynarmic/HEAD"));
 
-    cc::Build::new()
+    println!("cargo:rerun-if-env-changed=TOUCHHLE_FORCE_DYNARMIC_JIT");
+    let mut wrapper_build = cc::Build::new();
+    if env::var_os("TOUCHHLE_FORCE_DYNARMIC_JIT").is_some() {
+        wrapper_build.define("TOUCHHLE_FORCE_DYNARMIC_JIT", None);
+    }
+    wrapper_build
         .file(package_root.join("lib.cpp"))
+        .file(package_root.join("portable_interpreter.cpp"))
         .cpp(true)
-        .std("c++17")
+        .std("c++20")
+        .include(dynarmic_root.join("src"))
         .include(dynarmic_out.join("include"))
+        .include(&boost_path)
+        .include("/opt/homebrew/opt/boost/include")
         .compile("dynarmic_wrapper");
     rerun_if_changed(&package_root.join("lib.cpp"));
+    rerun_if_changed(&package_root.join("portable_interpreter.cpp"));
+    rerun_if_changed(&package_root.join("portable_interpreter.h"));
 }

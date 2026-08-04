@@ -107,6 +107,7 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
     use crate::window::TextInputEvent;
 
     // NSRunLoop will never call this function in headless mode.
+    env.window_mut().begin_guest_event_batch();
     while let Some(event) = env.window_mut().pop_event() {
         match event {
             Event::Quit => {
@@ -169,5 +170,12 @@ pub fn handle_events(env: &mut Environment) -> Option<Instant> {
         }
     }
 
-    ui_accelerometer::handle_accelerometer(env)
+    let accelerometer_due = ui_accelerometer::handle_accelerometer(env);
+    let deferred_touch_due = env.window().next_deferred_touch_due();
+    match (accelerometer_due, deferred_touch_due) {
+        (Some(accelerometer), Some(touch)) => Some(accelerometer.min(touch)),
+        (Some(accelerometer), None) => Some(accelerometer),
+        (None, Some(touch)) => Some(touch),
+        (None, None) => None,
+    }
 }

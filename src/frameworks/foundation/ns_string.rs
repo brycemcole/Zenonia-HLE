@@ -30,7 +30,7 @@ use crate::objc::{
     HostObject, NSZonePtr, ObjC,
 };
 use crate::{fs, Environment};
-use encoding_rs::{SHIFT_JIS, WINDOWS_1252};
+use encoding_rs::{EUC_KR, SHIFT_JIS, WINDOWS_1252};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
@@ -45,6 +45,7 @@ pub const NSShiftJISStringEncoding: NSUInteger = 8;
 pub const NSUnicodeStringEncoding: NSUInteger = 10;
 pub const NSWindowsCP1252StringEncoding: NSUInteger = 12;
 pub const NSMacOSRomanStringEncoding: NSUInteger = 30;
+pub const NSDOSKoreanStringEncoding: NSUInteger = 0x80000422;
 pub const NSUTF16StringEncoding: NSUInteger = NSUnicodeStringEncoding;
 pub const NSUTF16BigEndianStringEncoding: NSUInteger = 0x90000100;
 pub const NSUTF16LittleEndianStringEncoding: NSUInteger = 0x94000100;
@@ -62,6 +63,7 @@ const C_STRING_FRIENDLY_ENCODINGS: &[NSStringEncoding] = &[
     NSWindowsCP1252StringEncoding,
     NSMacOSRomanStringEncoding,
     NSISOLatin1StringEncoding,
+    NSDOSKoreanStringEncoding,
 ];
 
 pub const NSMaximumStringLength: NSUInteger = (i32::MAX - 1) as _;
@@ -134,6 +136,12 @@ impl StringHostObject {
                 assert!(!had_errors);
                 log_dbg!("ShiftJIS decoded {:?}", cow);
                 StringHostObject::Utf8(Cow::Owned(cow.to_string()))
+            }
+            NSDOSKoreanStringEncoding => {
+                let (cow, encoding_used, had_errors) = EUC_KR.decode(&bytes);
+                assert_eq!(encoding_used, EUC_KR);
+                assert!(!had_errors);
+                StringHostObject::Utf8(Cow::Owned(cow.into_owned()))
             }
             NSUTF16StringEncoding
             | NSUTF16BigEndianStringEncoding
@@ -1314,6 +1322,56 @@ pub const CLASSES: ClassExports = objc_classes! {
     () = msg![env; this setString:res];
 }
 
+- (NSUInteger)replaceOccurrencesOfString:(id)target // NSString*
+                               withString:(id)replacement // NSString*
+                                  options:(NSStringCompareOptions)options
+                                    range:(NSRange)range {
+    assert_ne!(target, nil);
+    assert_ne!(replacement, nil);
+
+    let target_units: Vec<u16> = env.objc.borrow::<StringHostObject>(target)
+        .iter_code_units().collect();
+    let replacement_units: Vec<u16> = env.objc.borrow::<StringHostObject>(replacement)
+        .iter_code_units().collect();
+    if target_units.is_empty() {
+        return 0;
+    }
+
+    let case_insensitive = options & NSCaseInsensitiveSearch != 0;
+    let host_object = env.objc.borrow_mut::<StringHostObject>(this);
+    let (contents, _) = host_object.convert_to_utf16_inplace();
+    let mut position = range.location as usize;
+    let mut search_end = position.saturating_add(range.length as usize).min(contents.len());
+    let mut replacements: NSUInteger = 0;
+
+    while position + target_units.len() <= search_end {
+        let candidate = &contents[position..position + target_units.len()];
+        let matches = if case_insensitive {
+            candidate.iter().zip(target_units.iter()).all(|(&left, &right)| {
+                match (char::from_u32(left as u32), char::from_u32(right as u32)) {
+                    (Some(left), Some(right)) => left.to_lowercase().eq(right.to_lowercase()),
+                    _ => left == right,
+                }
+            })
+        } else {
+            candidate == target_units.as_slice()
+        };
+
+        if matches {
+            contents.splice(
+                position..position + target_units.len(),
+                replacement_units.iter().copied(),
+            );
+            search_end = search_end - target_units.len() + replacement_units.len();
+            position += replacement_units.len();
+            replacements += 1;
+        } else {
+            position += 1;
+        }
+    }
+    replacements
+}
+
 @end
 
 // Our private subclass that is the single implementation of NSString for the
@@ -1433,7 +1491,9 @@ pub const CLASSES: ClassExports = objc_classes! {
     // TODO: avoid copy?
     let path = to_rust_string(env, path);
     let Ok(bytes) = env.fs.read(GuestPath::new(&path)) else {
-        assert!(error.is_null()); // TODO: error handling
+        if !error.is_null() {
+            env.mem.write(error, nil);
+        }
         release(env, this);
         return nil;
     };
@@ -1449,7 +1509,9 @@ pub const CLASSES: ClassExports = objc_classes! {
                        error:(MutPtr<id>)error { // NSError**
     let data: id = msg_class![env; NSData dataWithContentsOfURL:url];
     if data == nil {
-        assert!(error.is_null()); // TODO: error handling
+        if !error.is_null() {
+            env.mem.write(error, nil);
+        }
         release(env, this);
         return nil;
     }
@@ -1683,16 +1745,28 @@ fn data_using_encoding_lossy_inner(
         encoding == NSUTF8StringEncoding
             || encoding == NSASCIIStringEncoding
             || encoding == NSISOLatin1StringEncoding
+            || encoding == NSDOSKoreanStringEncoding
     );
 
     let string = to_rust_string(env, this);
-    if encoding == NSASCIIStringEncoding || encoding == NSISOLatin1StringEncoding {
-        assert!(string.as_bytes().iter().all(|byte| byte.is_ascii()));
-    }
-    let c_string = env.mem.alloc_and_write_cstr(string.as_bytes());
-    let length: NSUInteger = (string.len() + 1).try_into().unwrap();
+    let bytes = if encoding == NSDOSKoreanStringEncoding {
+        let (bytes, encoding_used, had_errors) = EUC_KR.encode(&string);
+        assert_eq!(encoding_used, EUC_KR);
+        assert!(!had_errors);
+        bytes.into_owned()
+    } else {
+        if encoding == NSASCIIStringEncoding || encoding == NSISOLatin1StringEncoding {
+            assert!(string.as_bytes().iter().all(|byte| byte.is_ascii()));
+        }
+        string.as_bytes().to_vec()
+    };
+    let length: NSUInteger = bytes.len().try_into().unwrap();
+    let data = env.mem.alloc(length);
+    env.mem
+        .bytes_at_mut(data.cast(), length)
+        .copy_from_slice(&bytes);
 
-    msg_class![env; NSData dataWithBytesNoCopy:(c_string.cast_void()) length:length]
+    msg_class![env; NSData dataWithBytesNoCopy:data length:length]
 }
 
 /// For use by [crate::dyld]: Handle static strings listed in the app binary.
@@ -2033,17 +2107,26 @@ pub fn get_bytes_buffer_inner(
             || encoding == NSASCIIStringEncoding
             || encoding == NSMacOSRomanStringEncoding
             || encoding == NSISOLatin1StringEncoding
+            || encoding == NSDOSKoreanStringEncoding
     );
 
     let src = to_rust_string(env, str);
-    if encoding == NSASCIIStringEncoding
-        || encoding == NSMacOSRomanStringEncoding
-        || encoding == NSISOLatin1StringEncoding
-    {
-        // TODO: properly support Mac OS Roman and ISO Latin 1 encoding.
-        // The first 128 characters are identical to the ASCII
-        assert!(src.as_bytes().iter().all(|byte| byte.is_ascii()));
-    }
+    let src = if encoding == NSDOSKoreanStringEncoding {
+        let (bytes, encoding_used, had_errors) = EUC_KR.encode(&src);
+        assert_eq!(encoding_used, EUC_KR);
+        assert!(!had_errors);
+        bytes.into_owned()
+    } else {
+        if encoding == NSASCIIStringEncoding
+            || encoding == NSMacOSRomanStringEncoding
+            || encoding == NSISOLatin1StringEncoding
+        {
+            // TODO: properly support Mac OS Roman and ISO Latin 1 encoding.
+            // The first 128 characters are identical to the ASCII
+            assert!(src.as_bytes().iter().all(|byte| byte.is_ascii()));
+        }
+        src.as_bytes().to_vec()
+    };
     let dest = env.mem.bytes_at_mut(buffer, buffer_size);
     let src_len = if include_null_terminator {
         src.len() + 1
@@ -2055,9 +2138,9 @@ pub fn get_bytes_buffer_inner(
     }
 
     let iter: Box<dyn Iterator<Item = &u8>> = if include_null_terminator {
-        Box::new(src.as_bytes().iter().chain(b"\0".iter()))
+        Box::new(src.iter().chain(b"\0".iter()))
     } else {
-        Box::new(src.as_bytes().iter())
+        Box::new(src.iter())
     };
     for (i, &byte) in iter.enumerate() {
         dest[i] = byte;

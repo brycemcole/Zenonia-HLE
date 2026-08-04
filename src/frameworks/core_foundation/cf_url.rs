@@ -10,7 +10,7 @@
 
 use super::cf_allocator::{kCFAllocatorDefault, CFAllocatorRef};
 use super::CFIndex;
-use crate::dyld::{export_c_func, FunctionExports};
+use crate::dyld::{export_c_func, ConstantExports, FunctionExports, HostConstant};
 use crate::frameworks::core_foundation::cf_string::{
     kCFStringEncodingASCII, CFStringConvertEncodingToNSStringEncoding, CFStringEncoding,
     CFStringRef,
@@ -19,11 +19,19 @@ use crate::frameworks::foundation::ns_string::{
     get_static_str, to_rust_string, NSUTF8StringEncoding,
 };
 use crate::frameworks::foundation::NSUInteger;
+use crate::fs::GuestPath;
 use crate::mem::{ConstPtr, MutPtr, Ptr};
-use crate::objc::{id, msg, msg_class, release};
+use crate::objc::{id, msg, msg_class, nil, release};
 use crate::Environment;
 
 pub type CFURLRef = super::CFTypeRef;
+
+const K_CF_URL_FILE_LENGTH: &str = "kCFURLFileLength";
+
+pub const CONSTANTS: ConstantExports = &[(
+    "_kCFURLFileLength",
+    HostConstant::NSString(K_CF_URL_FILE_LENGTH),
+)];
 
 type CFURLPathStyle = CFIndex;
 const kCFURLPOSIXPathStyle: CFURLPathStyle = 0;
@@ -194,6 +202,43 @@ fn CFURLHasDirectoryPath(env: &mut Environment, url: CFURLRef) -> bool {
         || msg![env; last isEqual:(get_static_str(env, ".."))]
 }
 
+fn CFURLCreatePropertyFromResource(
+    env: &mut Environment,
+    allocator: CFAllocatorRef,
+    url: CFURLRef,
+    property: CFStringRef,
+    error_code: MutPtr<i32>,
+) -> super::CFTypeRef {
+    assert!(allocator == kCFAllocatorDefault || env.mem.read(allocator).is_system_default());
+    if !error_code.is_null() {
+        env.mem.write(error_code, 0);
+    }
+    if url == nil || property == nil {
+        return Ptr::null();
+    }
+
+    let property_name = to_rust_string(env, property);
+    if property_name.as_ref() != K_CF_URL_FILE_LENGTH {
+        log!(
+            "TODO: CFURLCreatePropertyFromResource property '{}' -> NULL",
+            property_name
+        );
+        return Ptr::null();
+    }
+
+    let path: id = msg![env; url path];
+    let path = to_rust_string(env, path);
+    let Ok(bytes) = env.fs.read(GuestPath::new(&path)) else {
+        if !error_code.is_null() {
+            env.mem.write(error_code, -1);
+        }
+        return Ptr::null();
+    };
+    let size: i32 = bytes.len().try_into().unwrap();
+    let number: id = msg_class![env; NSNumber alloc];
+    msg![env; number initWithInt:size]
+}
+
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFURLGetFileSystemRepresentation(_, _, _, _)),
     export_c_func!(CFURLCreateFromFileSystemRepresentation(_, _, _, _)),
@@ -205,4 +250,5 @@ pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFURLCreateCopyAppendingPathComponent(_, _, _, _)),
     export_c_func!(CFURLCreateCopyDeletingLastPathComponent(_, _)),
     export_c_func!(CFURLHasDirectoryPath(_)),
+    export_c_func!(CFURLCreatePropertyFromResource(_, _, _, _)),
 ];

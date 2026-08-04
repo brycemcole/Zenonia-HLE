@@ -166,6 +166,13 @@ pub fn set_time_interval(env: &mut Environment, timer: id, interval: NSTimeInter
     host_object.rust_interval = Duration::from_secs_f64(interval);
 }
 
+/// Set the initial firing delay independently of the repeat interval.
+/// CFRunLoopTimer uses an absolute first fire date plus a separate interval.
+pub(crate) fn set_initial_fire_delay(env: &mut Environment, timer: id, delay: Duration) {
+    env.objc.borrow_mut::<NSTimerHostObject>(timer).due_by =
+        Some(Instant::now().checked_add(delay).unwrap());
+}
+
 /// For use by `NSRunLoop`
 pub(super) fn set_run_loop(env: &mut Environment, timer: id, run_loop: id) {
     let host_object = env.objc.borrow_mut::<NSTimerHostObject>(timer);
@@ -238,10 +245,18 @@ pub(super) fn handle_timer(env: &mut Environment, timer: id) -> Option<Instant> 
         let advance_by = rust_interval.checked_mul(advance_by).unwrap();
         Some(due_by.checked_add(advance_by).unwrap())
     } else {
-        ns_run_loop::remove_timer(env, run_loop, timer);
         None
     };
-    env.objc.borrow_mut::<NSTimerHostObject>(timer).due_by = new_due_by;
+    /* A one-shot timer remains registered while its callback runs. Legacy
+     * Core Foundation clients, including Zenonia 3, call
+     * CFRunLoopContainsTimer/CFRunLoopRemoveTimer from inside the callback.
+     * Removing it before dispatch makes that valid sequence fail and can
+     * create a storm of replacement timers. is_running_callback already
+     * prevents re-entrant firing, so defer invalidation/removal until after
+     * the callback. */
+    if repeats {
+        env.objc.borrow_mut::<NSTimerHostObject>(timer).due_by = new_due_by;
+    }
     env.objc
         .borrow_mut::<NSTimerHostObject>(timer)
         .is_running_callback = true;
@@ -257,6 +272,13 @@ pub(super) fn handle_timer(env: &mut Environment, timer: id) -> Option<Instant> 
 
     // Signature should be `- (void)timerDidFire:(NSTimer *)which`.
     let _: () = msg_send(env, (target, selector, timer));
+
+    if !repeats {
+        env.objc.borrow_mut::<NSTimerHostObject>(timer).due_by = None;
+        if ns_run_loop::contains_timer(env, run_loop, timer) {
+            ns_run_loop::remove_timer(env, run_loop, timer);
+        }
+    }
 
     env.objc
         .borrow_mut::<NSTimerHostObject>(timer)

@@ -2,10 +2,12 @@
 
 use super::ns_string;
 use crate::abi::{DotDotDot, VaList};
+use crate::cpu::Cpu;
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::libc::stdio::printf::printf_inner;
 use crate::objc::id;
 use crate::Environment;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn NSLog(
     env: &mut Environment,
@@ -36,6 +38,16 @@ fn NSLogv(
         },
         arg,
     );
+    if res.starts_with(b"NOT_REACHED") {
+        static NOT_REACHED_LOGS: AtomicUsize = AtomicUsize::new(0);
+        if NOT_REACHED_LOGS.fetch_add(1, Ordering::Relaxed) < 12 {
+            echo!(
+                "Z3PC NSLog NOT_REACHED pc={:#x} lr={:#x}",
+                env.cpu.regs()[Cpu::PC],
+                env.cpu.regs()[Cpu::LR],
+            );
+        }
+    }
     // TODO: Should we include a timestamp, like the real NSLog?
     echo!(
         "{}[{}] {}",

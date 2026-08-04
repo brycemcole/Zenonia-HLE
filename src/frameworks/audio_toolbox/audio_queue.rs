@@ -673,9 +673,40 @@ fn prime_audio_queue(env: &mut Environment, in_aq: AudioQueueRef) -> Result<(), 
         let volume = host_object.volume.clamp(0.0, 1.0);
         let mut al_source = 0;
         unsafe {
+            // An earlier OpenAL call may have left a sticky error behind. Do
+            // not let a stale backend error turn starting a guest audio queue
+            // into a host panic.
+            for _ in 0..8 {
+                if context.GetError() == al::AL_NO_ERROR {
+                    break;
+                }
+            }
             context.GenSources(1, &mut al_source);
+            let gen_error = context.GetError();
+            if gen_error != al::AL_NO_ERROR || al_source == 0 {
+                log!(
+                    "Warning: could not allocate an OpenAL source for audio queue {:?} \
+                     (error {:#x}); leaving this queue silent.",
+                    in_aq,
+                    gen_error
+                );
+                return Err(());
+            }
+
             context.Sourcef(al_source, al::AL_MAX_GAIN, volume);
-            assert!(context.GetError() == 0);
+            let gain_error = context.GetError();
+            if gain_error != al::AL_NO_ERROR {
+                log!(
+                    "Warning: could not configure OpenAL source {} for audio queue {:?} \
+                     (error {:#x}); leaving this queue silent.",
+                    al_source,
+                    in_aq,
+                    gain_error
+                );
+                context.DeleteSources(1, &al_source);
+                _ = context.GetError();
+                return Err(());
+            }
         };
         host_object.al_source = Some(al_source);
     }

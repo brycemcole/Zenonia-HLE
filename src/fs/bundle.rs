@@ -13,8 +13,12 @@ use std::fmt::Debug;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
 use zip::result::ZipError;
 use zip::ZipArchive;
+
+const BACKGROUND_MAP_PREWARM_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// A helper struct to build an FsNode with files and directories coming in
 /// arbitrary order. This is required, because ZIP files are allowed to store
@@ -72,6 +76,7 @@ pub enum BundleData {
     HostDirectory(PathBuf),
     Zip {
         zip: ZipArchive<std::fs::File>,
+        archive_path: PathBuf,
         /// Path to the app bundle inside the zip file.
         /// It should be `"Payload/<app name>.app"` (no trailing slash!).
         bundle_path: String,
@@ -120,14 +125,18 @@ impl BundleData {
         let mut zip =
             ZipArchive::new(file).map_err(|e| format!("Could not open IPA archive: {e}"))?;
         let bundle_path = Self::find_bundle_path_in_archive(&mut zip)?;
-        Ok(BundleData::Zip { zip, bundle_path })
+        Ok(BundleData::Zip {
+            zip,
+            archive_path: path.to_path_buf(),
+            bundle_path,
+        })
     }
 
     pub fn open_any(path: &Path) -> Result<BundleData, String> {
         if path.is_file()
             && path
                 .extension()
-                .map(|ext| ext.eq_ignore_ascii_case("ipa"))
+                .map(|ext| ext.eq_ignore_ascii_case("ipa") || ext.eq_ignore_ascii_case("z3pkg"))
                 .unwrap_or(false)
         {
             Ok(Self::open_ipa(path)?)
@@ -144,10 +153,17 @@ impl BundleData {
     pub(super) fn into_fs_node(self) -> FsNode {
         match self {
             BundleData::HostDirectory(path) => FsNode::from_host_dir(&path, false),
-            BundleData::Zip { zip, bundle_path } => {
+            BundleData::Zip {
+                zip,
+                archive_path,
+                bundle_path,
+            } => {
                 let archive = Rc::new(RefCell::new(zip));
-                let archive_cache = Rc::new(RefCell::new(HashMap::new()));
+                let archive_cache = Arc::new(RwLock::new(HashMap::new()));
                 let metadata_map = Rc::new(RefCell::new(HashMap::new()));
+                let prewarm_maps = bundle_path.to_ascii_lowercase().contains("zenonia3.app");
+                let mut prewarm_entries = Vec::new();
+                let mut prewarm_size: u64 = 0;
 
                 let mut archive_guard = (*archive).borrow_mut();
 
@@ -160,6 +176,32 @@ impl BundleData {
                         if file.is_dir() {
                             builder.add_directory(path);
                         } else {
+                            let modified = file.last_modified();
+                            let tm = tm::from(
+                                modified.year(),
+                                modified.month(),
+                                modified.day(),
+                                modified.hour(),
+                                modified.minute(),
+                                modified.second(),
+                            );
+                            metadata_map.borrow_mut().insert(
+                                i,
+                                ArchivedFileMetadata {
+                                    last_modified: calendar_date_to_timestamp(tm).into(),
+                                    size: file.size(),
+                                },
+                            );
+
+                            if prewarm_maps
+                                && path.as_str().starts_with("/map/")
+                                && prewarm_size.saturating_add(file.size())
+                                    <= BACKGROUND_MAP_PREWARM_LIMIT
+                            {
+                                prewarm_size += file.size();
+                                prewarm_entries.push(i);
+                            }
+
                             builder.add_file(
                                 path,
                                 FsNode::bundle_zip_file(IpaFileRef {
@@ -167,11 +209,23 @@ impl BundleData {
                                     archive_files_cache: archive_cache.clone(),
                                     metadata_map: metadata_map.clone(),
                                     index: i,
+                                    debug_path: path.as_str().to_string(),
                                 }),
                             );
                         }
                     }
                 }
+                drop(archive_guard);
+
+                if !prewarm_entries.is_empty() {
+                    prewarm_archive_entries(
+                        archive_path,
+                        prewarm_entries,
+                        prewarm_size,
+                        archive_cache,
+                    );
+                }
+
                 builder.build()
             }
         }
@@ -184,7 +238,9 @@ impl BundleData {
                     format!("Could not read Info.plist from the app bundle directory: {e}")
                 })
             }
-            BundleData::Zip { zip, bundle_path } => {
+            BundleData::Zip {
+                zip, bundle_path, ..
+            } => {
                 let mut file = zip
                     .by_name(&format!("{bundle_path}/Info.plist"))
                     .map_err(|e| format!("Could not open Info.plist from the IPA archive: {e}"))?;
@@ -210,15 +266,80 @@ struct ArchivedFileMetadata {
 /// Seeking in compressed files is hard, so the simple solution is to read the
 /// whole file into memory. This is shared so having multiple copies of the same
 /// file open won't waste memory.
-type DecompressedFile = Rc<[u8]>;
+type DecompressedFile = Arc<[u8]>;
+
+fn prewarm_archive_entries(
+    archive_path: PathBuf,
+    entries: Vec<usize>,
+    expected_size: u64,
+    archive_files_cache: Arc<RwLock<HashMap<usize, DecompressedFile>>>,
+) {
+    std::thread::spawn(move || {
+        let started = Instant::now();
+        let archive_file = match std::fs::File::open(&archive_path) {
+            Ok(file) => file,
+            Err(error) => {
+                eprintln!(
+                    "touchHLE bundle prewarm: could not reopen {}: {error}",
+                    archive_path.display()
+                );
+                return;
+            }
+        };
+        let mut archive = match ZipArchive::new(archive_file) {
+            Ok(archive) => archive,
+            Err(error) => {
+                eprintln!(
+                    "touchHLE bundle prewarm: could not read {}: {error}",
+                    archive_path.display()
+                );
+                return;
+            }
+        };
+
+        let mut warmed_files = 0;
+        let mut warmed_bytes = 0;
+        for index in entries {
+            if archive_files_cache.read().unwrap().contains_key(&index) {
+                continue;
+            }
+            let mut file = match archive.by_index(index) {
+                Ok(file) => file,
+                Err(error) => {
+                    eprintln!("touchHLE bundle prewarm: entry {index} failed: {error}");
+                    continue;
+                }
+            };
+            let mut bytes = Vec::with_capacity(file.size().try_into().unwrap_or(0));
+            if let Err(error) = file.read_to_end(&mut bytes) {
+                eprintln!("touchHLE bundle prewarm: entry {index} failed: {error}");
+                continue;
+            }
+            let bytes: DecompressedFile = Arc::from(bytes);
+            warmed_bytes += bytes.len();
+            warmed_files += 1;
+            archive_files_cache
+                .write()
+                .unwrap()
+                .entry(index)
+                .or_insert(bytes);
+        }
+
+        eprintln!(
+            "touchHLE bundle prewarm: cached {warmed_files} map files ({warmed_bytes}/{expected_size} bytes) in {:.1} ms",
+            started.elapsed().as_secs_f64() * 1000.0
+        );
+    });
+}
 
 /// Represents a file inside an IPA bundle that can be opened.
 #[derive(Debug)]
 pub struct IpaFileRef {
     archive: Rc<RefCell<ZipArchive<std::fs::File>>>,
-    archive_files_cache: Rc<RefCell<HashMap<usize, DecompressedFile>>>,
+    archive_files_cache: Arc<RwLock<HashMap<usize, DecompressedFile>>>,
     metadata_map: Rc<RefCell<HashMap<usize, ArchivedFileMetadata>>>,
     index: usize,
+    debug_path: String,
 }
 
 impl IpaFileRef {
@@ -229,8 +350,20 @@ impl IpaFileRef {
         // done each time, which is extremely slow.
         // The solution here is to cache unzipped data in memory, which should
         // be OK as early iOS IPA files are relatively small in size.
-        let mut archive_cache = (*self.archive_files_cache).borrow_mut();
-        archive_cache.entry(self.index).or_insert_with(|| {
+        if let Some(cached_file) = self
+            .archive_files_cache
+            .read()
+            .unwrap()
+            .get(&self.index)
+            .cloned()
+        {
+            return IpaFile {
+                file: Cursor::new(cached_file),
+            };
+        }
+
+        let started = Instant::now();
+        let decompressed_file = {
             let mut archive = (*self.archive).borrow_mut();
             let mut file = match archive.by_index(self.index) {
                 Ok(file) => file,
@@ -243,44 +376,34 @@ impl IpaFileRef {
                 // always have a valid index
                 Err(e) => panic!("BUG: could not open file from IPA bundle: {e}"),
             };
-            let mut metadata_map = (*self.metadata_map).borrow_mut();
-            assert!(!metadata_map.contains_key(&self.index));
-            let modified = file.last_modified();
-            // This is not the cleanest way!
-            // TODO: just use `time` or `chrono` crates for time conversions
-            // (this also entails a lot of refactoring in [crate::libc:time])
-            let tm = tm::from(
-                modified.year(),
-                modified.month(),
-                modified.day(),
-                modified.hour(),
-                modified.minute(),
-                modified.second(),
-            );
-            let timestamp = calendar_date_to_timestamp(tm);
-            metadata_map.insert(
-                self.index,
-                ArchivedFileMetadata {
-                    last_modified: timestamp.into(),
-                    size: file.size(),
-                },
-            );
             let mut buf = Vec::new();
             file.read_to_end(&mut buf).unwrap();
-            Rc::from(buf)
-        });
-        let cached_file = Rc::clone(archive_cache.get(&self.index).unwrap());
+            Arc::from(buf)
+        };
+        let cached_file = self
+            .archive_files_cache
+            .write()
+            .unwrap()
+            .entry(self.index)
+            .or_insert(decompressed_file)
+            .clone();
+
+        let elapsed = started.elapsed();
+        if self.debug_path.starts_with("/map/") || elapsed.as_millis() >= 10 {
+            eprintln!(
+                "touchHLE bundle cache miss: {} ({} bytes, {:.1} ms)",
+                self.debug_path,
+                cached_file.len(),
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
+
         IpaFile {
             file: Cursor::new(cached_file),
         }
     }
 
     pub fn get_last_modified(&self) -> time_t {
-        if !self.metadata_map.borrow().contains_key(&self.index) {
-            // This will force metadata loading
-            // TODO: get metadata without reading the file
-            _ = self.open();
-        }
         self.metadata_map
             .borrow()
             .get(&self.index)
@@ -290,11 +413,6 @@ impl IpaFileRef {
             .unwrap()
     }
     pub fn get_size(&self) -> u64 {
-        if !self.metadata_map.borrow().contains_key(&self.index) {
-            // This will force metadata loading
-            // TODO: get metadata without reading the file
-            _ = self.open();
-        }
         self.metadata_map.borrow().get(&self.index).unwrap().size
     }
 }

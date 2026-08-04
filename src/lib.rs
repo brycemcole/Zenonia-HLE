@@ -64,11 +64,11 @@ pub use touchHLE_version::*;
 
 /// This is the true entry point on Android (SDLActivity calls it after
 /// initialization). On other platforms the true entry point is in src/bin.rs.
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 #[no_mangle]
 pub extern "C" fn SDL_main(
-    _argc: std::ffi::c_int,
-    _argv: *const *const std::ffi::c_char,
+    argc: std::ffi::c_int,
+    argv: *const *const std::ffi::c_char,
 ) -> std::ffi::c_int {
     // Rust's default panic handler prints to stderr, but on Android that just
     // gets discarded, so we set a custom hook to make debugging easier.
@@ -87,8 +87,34 @@ pub extern "C" fn SDL_main(
         }
     }));
 
-    // Empty args: brings up app picker.
-    match main([String::new()].into_iter()) {
+    #[cfg(target_os = "android")]
+    let args = vec![String::new()];
+    #[cfg(target_os = "ios")]
+    let args: Vec<String> = {
+        let executable = if argc > 0 {
+            unsafe { std::ffi::CStr::from_ptr(*argv) }
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            String::new()
+        };
+        let ipa = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("Zenonia3.z3pkg")
+            .to_string_lossy()
+            .into_owned();
+        vec![
+            executable,
+            ipa,
+            "--fullscreen".to_owned(),
+            "--landscape-right".to_owned(),
+            "--no-error-popup".to_owned(),
+        ]
+    };
+
+    match main(args.into_iter()) {
         Ok(_) => echo!("touchHLE finished"),
         Err(e) => echo!("touchHLE errored: {e:?}"),
     }

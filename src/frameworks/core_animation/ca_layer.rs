@@ -671,15 +671,23 @@ fn transform_for_conversion(env: &mut Environment, this: id, other: id) -> CGAff
 
         if this_superlayer == nil && other_superlayer == nil {
             if need_common_ancestor {
-                panic!("Layers {this:?} and {other:?} have no common ancestor!");
+                // UIKit can briefly ask for conversions between detached view
+                // hierarchies while presenting an alert. Treat their root
+                // layers as sharing screen space instead of terminating the
+                // app; the accumulated transforms already map both layers to
+                // their respective root coordinate spaces.
+                log!(
+                    "Warning: layers {this:?} and {other:?} have no common ancestor; \
+                     converting through their root coordinate spaces."
+                );
+                break (nil, this_transform, other_transform);
             } else {
                 break (nil, this_transform, other_transform);
             }
         }
     };
 
-    assert!((common_ancestor == nil) != need_common_ancestor);
-    if need_common_ancestor {
+    if common_ancestor != nil {
         log_dbg!("{this:?} and {other:?}'s common ancestor: {common_ancestor:?}",);
     }
     log_dbg!("{this:?}'s transform in {common_ancestor:?}: {this_transform:?}");
