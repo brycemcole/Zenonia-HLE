@@ -35,7 +35,8 @@ guest ARM code
   → Mac display
 ```
 
-Zenonia defaults to `gles1_native` and `--force-composition`. Earlier
+The public Mac build defaults to `gles1_on_gl2` and `--force-composition`.
+The experimental iPhone host uses the native GLES driver. Earlier
 direct-present experiments could leave black, stale, or menu-only frames.
 Composition is therefore the supported path even when it carries some overhead.
 
