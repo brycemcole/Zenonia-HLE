@@ -72,12 +72,31 @@ pub unsafe fn present_frame(
     ];
     gles.EnableClientState(gles11::VERTEX_ARRAY);
     gles.VertexPointer(2, gles11::FLOAT, 0, vertices.as_ptr() as *const GLvoid);
-    let tex_coords: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let mut tex_coords: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    for coords in tex_coords.chunks_exact_mut(2) {
+        [coords[0], coords[1]] = rotation_matrix.transform([coords[0], coords[1]]);
+    }
+    // The old fixed-function texture matrix rotated around (0, 0) and relied
+    // on GL_REPEAT to wrap negative co-ordinates. NPOT textures on GLES 1.1
+    // require CLAMP_TO_EDGE, so normalize the rotated unit square back into
+    // 0...1 instead. This covers all four right-angle device orientations and
+    // the splash-screen Y flip without sampling an incomplete NPOT texture.
+    let min_s = tex_coords
+        .chunks_exact(2)
+        .map(|coords| coords[0])
+        .fold(f32::INFINITY, f32::min);
+    let min_t = tex_coords
+        .chunks_exact(2)
+        .map(|coords| coords[1])
+        .fold(f32::INFINITY, f32::min);
+    for coords in tex_coords.chunks_exact_mut(2) {
+        coords[0] -= min_s;
+        coords[1] -= min_t;
+    }
     gles.EnableClientState(gles11::TEXTURE_COORD_ARRAY);
     gles.TexCoordPointer(2, gles11::FLOAT, 0, tex_coords.as_ptr() as *const GLvoid);
-    let matrix = Matrix::<4>::from(&rotation_matrix);
     gles.MatrixMode(gles11::TEXTURE);
-    gles.LoadMatrixf(matrix.columns().as_ptr() as *const _);
+    gles.LoadIdentity();
     gles.Enable(gles11::TEXTURE_2D);
     gles.DrawArrays(gles11::TRIANGLES, 0, 6);
     // clean this up so we don't need to worry about it in e.g. Core Animation

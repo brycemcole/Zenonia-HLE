@@ -56,6 +56,11 @@ pub struct Options {
     pub print_fps: bool,
     pub fps_limit: Option<f64>,
     pub force_composition: bool,
+    /// Target interval for Zenonia 3's legacy one-shot frame timer.
+    pub zenonia_frame_timer_ms: Option<f64>,
+    /// Allow Zenonia 3 to present its native EAGL surface without the
+    /// compositor once a rendered game frame has been observed.
+    pub zenonia_native_fast_path: bool,
     pub network_access: bool,
     pub popup_errors: bool,
     pub dumping_options: DumpingOptions,
@@ -89,6 +94,8 @@ impl Default for Options {
             print_fps: false,
             fps_limit: Some(60.0), // Original iPhone is 60Hz and uses v-sync,
             force_composition: false,
+            zenonia_frame_timer_ms: None,
+            zenonia_native_fast_path: false,
             network_access: false,
             popup_errors: true,
             dumping_options: Default::default(),
@@ -242,6 +249,15 @@ impl Options {
             }
         } else if arg == "--force-composition" {
             self.force_composition = true;
+        } else if let Some(value) = arg.strip_prefix("--zenonia-frame-timer-ms=") {
+            let milliseconds: f64 = value
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .ok_or_else(|| "Invalid value for --zenonia-frame-timer-ms=".to_string())?;
+            self.zenonia_frame_timer_ms = Some(milliseconds);
+        } else if arg == "--zenonia-native-fast-path" {
+            self.zenonia_native_fast_path = true;
         } else if arg == "--allow-network-access" {
             self.network_access = true;
         } else if arg == "--no-error-popup" {

@@ -12,13 +12,15 @@ use crate::abi::GuestFunction;
 use crate::dyld::{export_c_func, FunctionExports};
 use crate::frameworks::core_foundation::cf_allocator::{kCFAllocatorDefault, CFAllocatorRef};
 use crate::frameworks::core_foundation::cf_run_loop::{CFRunLoopMode, CFRunLoopRef};
-use crate::frameworks::core_foundation::time::{CFAbsoluteTime, CFTimeInterval};
+use crate::frameworks::core_foundation::time::{apple_epoch, CFAbsoluteTime, CFTimeInterval};
 use crate::frameworks::core_foundation::CFIndex;
+use crate::frameworks::foundation::ns_timer;
 use crate::mem::{MutPtr, MutVoidPtr, SafeRead};
 use crate::objc::{
-    id, msg, msg_class, nil, objc_classes, Class, ClassExports, HostObject, NSZonePtr,
+    id, msg, msg_class, nil, objc_classes, retain, Class, ClassExports, HostObject, NSZonePtr,
 };
 use crate::Environment;
+use std::time::{Duration, SystemTime};
 
 type CFRunLoopTimerRef = super::CFTypeRef;
 type CFOptionFlags = u32;
@@ -39,7 +41,7 @@ unsafe impl SafeRead for CFRunLoopTimerContext {}
 fn CFRunLoopTimerCreate(
     env: &mut Environment,
     allocator: CFAllocatorRef,
-    _fire_date: CFAbsoluteTime, // TODO
+    fire_date: CFAbsoluteTime,
     interval: CFTimeInterval,
     flags: CFOptionFlags,
     order: CFIndex,
@@ -74,11 +76,26 @@ fn CFRunLoopTimerCreate(
     let selector = env.objc.lookup_selector("timerFireMethod:").unwrap();
 
     let repeats = interval > 0.0;
-    msg_class![env; NSTimer timerWithTimeInterval:interval
-                                           target:target
-                                         selector:selector
-                                         userInfo:nil
-                                          repeats:repeats]
+    let timer = msg_class![env; NSTimer timerWithTimeInterval:interval
+                                                 target:target
+                                               selector:selector
+                                               userInfo:nil
+                                                repeats:repeats];
+    let now = SystemTime::now()
+        .duration_since(apple_epoch())
+        .unwrap()
+        .as_secs_f64();
+    let fire_date = if callout.addr_without_thumb_bit() == 0xd77cc {
+        env.options
+            .zenonia_frame_timer_ms
+            .map_or(fire_date, |milliseconds| now + milliseconds / 1000.0)
+    } else {
+        fire_date
+    };
+    let first_fire_delay = Duration::from_secs_f64((fire_date - now).max(0.0));
+    ns_timer::set_initial_fire_delay(env, timer, first_fire_delay);
+    // Core Foundation's Create Rule requires the caller to own the result.
+    retain(env, timer)
 }
 
 fn CFRunLoopAddTimer(
@@ -100,10 +117,15 @@ fn CFRunLoopTimerInvalidate(env: &mut Environment, timer: CFRunLoopTimerRef) {
     () = msg![env; timer invalidate];
 }
 
+fn CFRunLoopTimerIsValid(env: &mut Environment, timer: CFRunLoopTimerRef) -> bool {
+    msg![env; timer isValid]
+}
+
 pub const FUNCTIONS: FunctionExports = &[
     export_c_func!(CFRunLoopTimerCreate(_, _, _, _, _, _, _)),
     export_c_func!(CFRunLoopAddTimer(_, _, _)),
     export_c_func!(CFRunLoopTimerInvalidate(_)),
+    export_c_func!(CFRunLoopTimerIsValid(_)),
 ];
 
 /// Belongs to _touchHLE_CFTimerTarget

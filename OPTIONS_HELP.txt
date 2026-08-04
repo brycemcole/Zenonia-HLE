@@ -277,6 +277,16 @@ Other options:
         Enabling this option may solve some rendering issues, but implies
         a performance hit which is undesirable in most of the cases.
 
+    --zenonia-frame-timer-ms=...
+        Set the interval used by Zenonia 3's legacy frame timer. This is a
+        compatibility option for modern hosts; the recommended Zenonia 3
+        default is 16.667 milliseconds.
+
+    --zenonia-native-fast-path
+        Allow Zenonia 3's fullscreen EAGL surface to bypass the compositor
+        after a rendered game frame has been observed. The initial title and
+        menu frames remain composited until the game surface is ready.
+
     --allow-network-access
         Allow apps running in touchHLE to access the Internet and the local network.
 

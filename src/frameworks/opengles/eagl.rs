@@ -7,7 +7,8 @@
 
 use crate::dyld::{ConstantExports, HostConstant};
 use crate::frameworks::core_animation::ca_eagl_layer::{
-    find_fullscreen_eagl_layer, get_pixels_vec_for_presenting, present_pixels,
+    find_fullscreen_eagl_layer, get_pixels_vec_for_presenting, mark_zenonia_fast_path_ready,
+    present_pixels,
 };
 use crate::frameworks::core_graphics::{CGRect, CGSize};
 use crate::frameworks::foundation::ns_string::get_static_str;
@@ -16,6 +17,7 @@ use crate::gles::gles11_raw as gles11; // constants only
 use crate::gles::gles11_raw::types::*;
 use crate::gles::present::{present_frame, FpsCounter};
 use crate::gles::{create_gles1_ctx, gles1_on_gl2, GLESContext, GLES};
+use crate::matrix::Matrix;
 use crate::mem::MutPtr;
 use crate::objc::{id, msg, nil, objc_classes, release, retain, ClassExports, HostObject};
 use crate::options::Options;
@@ -66,6 +68,10 @@ pub(super) struct EAGLContextHostObject {
     renderbuffer_drawable_bindings: Rc<RefCell<HashMap<GLuint, id>>>,
     fps_counter: Option<FpsCounter>,
     next_frame_due: Option<Instant>,
+    /// Zenonia's title/menu surface is supplied by a native UIKit overlay;
+    /// switch to direct EAGL presentation only after the game framebuffer has
+    /// produced a real world frame.
+    zenonia_fast_path_ready: bool,
     pub mapped_buffers: HashMap<GLuint, (MutPtr<GLvoid>, *mut GLvoid)>,
 }
 impl HostObject for EAGLContextHostObject {}
@@ -82,6 +88,7 @@ pub const CLASSES: ClassExports = objc_classes! {
         renderbuffer_drawable_bindings: Rc::new(RefCell::new(HashMap::new())),
         fps_counter: None,
         next_frame_due: None,
+        zenonia_fast_path_ready: false,
         mapped_buffers: HashMap::new(),
     });
     env.objc.alloc_object(this, host_object, &mut env.mem)
@@ -224,7 +231,7 @@ pub const CLASSES: ClassExports = objc_classes! {
     }
     let internalformat = gles11::RGBA8_OES;
 
-    let (width, height) = {
+    let (mut width, height) = {
         let bounds: CGRect = msg![env; drawable bounds];
         let CGSize { width, height } = bounds.size;
         assert!((0.0..(u32::MAX as f32)).contains(&width));
@@ -234,7 +241,21 @@ pub const CLASSES: ClassExports = objc_classes! {
     };
 
     let window = env.window.as_mut().expect("OpenGL ES is not supported in headless mode");
-
+    // Zenonia 3 renders its landscape game into a 480x320 EAGL surface.
+    // Give that surface the host display's aspect ratio so the game can draw
+    // additional world at the sides instead of stretching the original image.
+    if std::env::var_os("TOUCHHLE_ZENONIA_ULTRAWIDE").is_some()
+        && width == 480
+        && height == 320
+    {
+        let (host_width, host_height) = window.host_drawable_size();
+        let host_long = host_width.max(host_height);
+        let host_short = host_width.min(host_height).max(1);
+        width = ((height as u64 * host_long as u64 + host_short as u64 / 2)
+            / host_short as u64) as u32;
+        width = width.clamp(480, 736);
+        log!("Zenonia ultrawide EAGL surface: {width}x{height}");
+    }
     let renderbuffer = {
         // Unclear from documentation if this method requires an appropriate
         // context to already be active, but that seems to be the case
@@ -302,9 +323,18 @@ pub const CLASSES: ClassExports = objc_classes! {
         return false;
     };
 
+    let zenonia_native_fast_path = env.options.zenonia_native_fast_path;
+    let zenonia_fast_path_ready = env
+        .objc
+        .borrow::<EAGLContextHostObject>(this)
+        .zenonia_fast_path_ready;
     // We're presenting to the opaque CAEAGLLayer that covers the screen.
-    // We can use the fast path where we skip composition and present directly.
-    if drawable == fullscreen_layer {
+    // Zenonia starts with a native title/menu overlay whose EAGL surface is a
+    // light placeholder, so keep compositing until the game framebuffer has
+    // supplied a substantive frame.
+    let use_direct_path = drawable == fullscreen_layer
+        && (!zenonia_native_fast_path || zenonia_fast_path_ready);
+    if use_direct_path {
         log_dbg!(
             "Layer {:?} is the fullscreen layer, presenting renderbuffer {:?} directly (fast path).",
             drawable,
@@ -315,7 +345,11 @@ pub const CLASSES: ClassExports = objc_classes! {
             present_renderbuffer(env);
         }
     } else {
-        if fullscreen_layer != nil {
+        if fullscreen_layer != nil
+            && !(zenonia_native_fast_path
+                && drawable == fullscreen_layer
+                && !zenonia_fast_path_ready)
+        {
             // If there's a single layer that covers the screen, and this isn't
             // it, there's no point in presenting the output because it won't be
             // seen. Using a noisy log because it's a weird scenario and might
@@ -350,7 +384,17 @@ pub const CLASSES: ClassExports = objc_classes! {
                 read_renderbuffer(gles.as_mut(), pixels_vec)
             }
         };
+        let game_frame_ready = zenonia_native_fast_path
+            && !zenonia_fast_path_ready
+            && zenonia_frame_has_game_content(&pixels_vec);
         present_pixels(env, drawable, pixels_vec, width, height);
+        if game_frame_ready {
+            mark_zenonia_fast_path_ready();
+            env.objc
+                .borrow_mut::<EAGLContextHostObject>(this)
+                .zenonia_fast_path_ready = true;
+            log_dbg!("Zenonia game framebuffer ready; enabling direct EAGL presentation");
+        }
     }
 
     if let Some(sleep_for) = sleep_for {
@@ -363,6 +407,42 @@ pub const CLASSES: ClassExports = objc_classes! {
 @end
 
 };
+
+/// The title/menu controllers render a nearly uniform light placeholder into
+/// the EAGL surface while their native UIKit content is composited above it.
+/// The gameplay framebuffer has broad dark/bright and chromatic variation, so
+/// it is safe to use that transition as the direct-presentation handoff.
+fn zenonia_frame_has_game_content(pixels: &[u8]) -> bool {
+    let mut pixel_count = 0u64;
+    let mut non_bright_pixels = 0u64;
+    let mut varied_pixels = 0u64;
+    let mut brightness_sum = 0u64;
+
+    for pixel in pixels.chunks_exact(4) {
+        let red = pixel[0] as u64;
+        let green = pixel[1] as u64;
+        let blue = pixel[2] as u64;
+        let brightest = red.max(green).max(blue);
+        let darkest = red.min(green).min(blue);
+        brightness_sum += red + green + blue;
+        pixel_count += 1;
+        if brightest < 245 {
+            non_bright_pixels += 1;
+        }
+        if brightest.saturating_sub(darkest) > 16 {
+            varied_pixels += 1;
+        }
+    }
+
+    if pixel_count == 0 {
+        return false;
+    }
+
+    let average_brightness = brightness_sum / (pixel_count * 3);
+    non_bright_pixels > pixel_count / 2
+        && varied_pixels > pixel_count / 2
+        && (40..=220).contains(&average_brightness)
+}
 
 /// Implement framerate limiting.
 ///
@@ -461,6 +541,12 @@ unsafe fn get_floats<const N: usize>(gles: &mut dyn GLES, pname: GLenum) -> [GLf
     gles.GetFloatv(pname, res.as_mut_ptr());
     res
 }
+// Safety: caller's responsibility to use appropriate N.
+unsafe fn get_booleans<const N: usize>(gles: &mut dyn GLES, pname: GLenum) -> [GLboolean; N] {
+    let mut res = [gles11::FALSE; N];
+    gles.GetBooleanv(pname, res.as_mut_ptr());
+    res
+}
 unsafe fn get_renderbuffer_size(gles: &mut dyn GLES) -> (GLsizei, GLsizei) {
     let mut width: GLint = 0;
     let mut height: GLint = 0;
@@ -548,17 +634,25 @@ unsafe fn read_renderbuffer(gles: &mut dyn GLES, mut pixel_buffer: Vec<u8>) -> (
 /// doing so. The front and back buffers are then swapped.
 unsafe fn present_renderbuffer(env: &mut Environment) {
     // Save these for when we need to draw the frame
-    let viewport = env.window.as_mut().unwrap().viewport();
-    let rotation_matrix = env.window.as_mut().unwrap().rotation_matrix();
+    let viewport = env.window.as_mut().unwrap().presentation_viewport();
+    let rotation_matrix = if env.options.zenonia_native_fast_path {
+        // The experimental sibling path already bypasses the rotated
+        // Core Animation hierarchy, so applying the window rotation here
+        // would rotate Zenonia's landscape framebuffer a second time.
+        Matrix::identity()
+    } else {
+        env.window.as_mut().unwrap().rotation_matrix()
+    };
     let virtual_cursor_visible_at = env.window.as_mut().unwrap().virtual_cursor_visible_at();
 
-    let gles_ctx = super::get_thread_context(
-        &mut env.framework_state.opengles,
-        &mut env.objc,
-        env.current_thread,
-    );
-
-    let mut gles_boxed = gles_ctx.make_current(env.window.as_mut().unwrap());
+    let mut gles_boxed = {
+        let gles_ctx = super::get_thread_context(
+            &mut env.framework_state.opengles,
+            &mut env.objc,
+            env.current_thread,
+        );
+        gles_ctx.make_current(env.window.as_mut().unwrap())
+    };
     let gles = gles_boxed.as_mut();
 
     // We can't directly copy the content of the renderbuffer to the default
@@ -573,6 +667,13 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
     // To avoid confusing the guest app, we need to be able to undo any
     // state changes we make.
     let old_framebuffer: GLuint = get_int(gles, gles11::FRAMEBUFFER_BINDING_OES) as _;
+    let old_active_texture: GLenum = get_int(gles, gles11::ACTIVE_TEXTURE) as _;
+    let old_client_active_texture: GLenum = get_int(gles, gles11::CLIENT_ACTIVE_TEXTURE) as _;
+    // GL_TEXTURE0 is part of GLES 1.1 but is missing from the generated
+    // constants used by this crate.
+    const TEXTURE0: GLenum = 0x84c0;
+    gles.ActiveTexture(TEXTURE0);
+    gles.ClientActiveTexture(TEXTURE0);
     let old_texture_2d: GLuint = get_int(gles, gles11::TEXTURE_BINDING_2D) as _;
 
     // Create a framebuffer we can use to read from the renderbuffer
@@ -586,7 +687,10 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
         renderbuffer,
     );
 
-    // Create a texture with a copy of the pixels in the framebuffer
+    // Create a texture with a copy of the pixels in the framebuffer. The
+    // texture is intentionally short-lived: a guest GL texture name can
+    // collide with a cached host name after the guest deletes and reallocates
+    // its own textures, which makes a persistent presentation texture unsafe.
     let mut texture: GLuint = 0;
     gles.GenTextures(1, &mut texture);
     gles.BindTexture(gles11::TEXTURE_2D, texture);
@@ -607,11 +711,37 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
         gles11::TEXTURE_MIN_FILTER,
         gles11::LINEAR as _,
     );
+    gles.TexParameteri(
+        gles11::TEXTURE_2D,
+        gles11::TEXTURE_MAG_FILTER,
+        gles11::LINEAR as _,
+    );
+    // The guest renderbuffer is normally 480x320, which is NPOT. GLES 1.1
+    // requires both wrap modes to be CLAMP_TO_EDGE for an NPOT texture to be
+    // complete. Without these settings the direct fullscreen fast path samples
+    // white, which previously forced us onto the much slower readback-based
+    // Core Animation compositor.
+    gles.TexParameteri(
+        gles11::TEXTURE_2D,
+        gles11::TEXTURE_WRAP_S,
+        gles11::CLAMP_TO_EDGE as _,
+    );
+    gles.TexParameteri(
+        gles11::TEXTURE_2D,
+        gles11::TEXTURE_WRAP_T,
+        gles11::CLAMP_TO_EDGE as _,
+    );
 
     // Clean up the framebuffer object since we no longer need it.
     // This also sets the framebuffer bindings back to zero, so rendering
     // will go to the default framebuffer (the window).
     gles.DeleteFramebuffersOES(1, &src_framebuffer);
+
+    /* Deleting the currently bound temporary FBO resets the native driver to
+     * framebuffer 0 without going through GLES::BindFramebufferOES. On UIKit,
+     * touchHLE's abstract default target must be translated to SDL's explicit
+     * EAGL drawable FBO, so issue the bind explicitly before drawing. */
+    gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, 0);
 
     // Reset various things that could affect the quad or virtual cursor we're
     // going to draw. Back up the old state while doing so, so it can be
@@ -644,6 +774,8 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
     }
     let old_color: [GLfloat; 4] = get_floats(gles, gles11::CURRENT_COLOR);
     gles.Color4f(1.0, 1.0, 1.0, 1.0);
+    let old_color_mask: [GLboolean; 4] = get_booleans(gles, gles11::COLOR_WRITEMASK);
+    gles.ColorMask(gles11::TRUE, gles11::TRUE, gles11::TRUE, gles11::TRUE);
 
     // Back up other things that will be modified while drawing.
     let old_viewport: (GLint, GLint, GLsizei, GLsizei) = {
@@ -680,7 +812,8 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
     // Draw the quad
     present_frame(gles, viewport, rotation_matrix, virtual_cursor_visible_at);
 
-    // Clean up the texture
+    // Clean up the temporary presentation texture before restoring guest
+    // state. This is the proven-safe path for the Simulator GLES backend.
     gles.DeleteTextures(1, &texture);
 
     // Restore all the state saved before rendering
@@ -707,6 +840,12 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
     }
     gles.MatrixMode(old_matrix_mode);
     gles.Color4f(old_color[0], old_color[1], old_color[2], old_color[3]);
+    gles.ColorMask(
+        old_color_mask[0],
+        old_color_mask[1],
+        old_color_mask[2],
+        old_color_mask[3],
+    );
     gles.Viewport(
         old_viewport.0,
         old_viewport.1,
@@ -751,11 +890,22 @@ unsafe fn present_renderbuffer(env: &mut Environment) {
     // when swapping the window, so this is the perfect moment.
     env.window.as_ref().unwrap().swap_window();
 
-    let mut gles_boxed = gles_ctx.make_current(env.window.as_mut().unwrap());
+    let mut gles_boxed = {
+        let gles_ctx = super::get_thread_context(
+            &mut env.framework_state.opengles,
+            &mut env.objc,
+            env.current_thread,
+        );
+        gles_ctx.make_current(env.window.as_mut().unwrap())
+    };
     let gles = gles_boxed.as_mut();
 
     // Restore the other bindings
+    gles.ActiveTexture(TEXTURE0);
+    gles.ClientActiveTexture(TEXTURE0);
     gles.BindTexture(gles11::TEXTURE_2D, old_texture_2d);
+    gles.ActiveTexture(old_active_texture);
+    gles.ClientActiveTexture(old_client_active_texture);
     gles.BindFramebufferOES(gles11::FRAMEBUFFER_OES, old_framebuffer);
 
     // { let err = gles.GetError(); if err != 0 { panic!("{:#x}", err); } }

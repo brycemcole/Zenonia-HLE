@@ -21,6 +21,42 @@ use crate::window::{GLContext, GLVersion, Window};
 use std::ffi::CStr;
 use std::marker::PhantomData;
 
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn UIKit_GL_BindCurrentDrawable();
+}
+
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+unsafe fn expand_rgb565_to_rgba8(
+    pixels: *const GLvoid,
+    width: GLsizei,
+    height: GLsizei,
+) -> Option<Vec<u8>> {
+    if pixels.is_null() || width <= 0 || height <= 0 {
+        return None;
+    }
+
+    let pixel_count = (width as usize).checked_mul(height as usize)?;
+    let byte_count = pixel_count.checked_mul(4)?;
+    let mut rgba8 = Vec::with_capacity(byte_count);
+    let rgb565 = pixels.cast::<u16>();
+
+    for index in 0..pixel_count {
+        // Guest buffers are not guaranteed to preserve u16 alignment when
+        // translated into host memory.
+        let pixel = rgb565.add(index).read_unaligned();
+        let red = ((pixel >> 11) & 0x1f) as u32;
+        let green = ((pixel >> 5) & 0x3f) as u32;
+        let blue = (pixel & 0x1f) as u32;
+        rgba8.push(((red * 255 + 15) / 31) as u8);
+        rgba8.push(((green * 255 + 31) / 63) as u8);
+        rgba8.push(((blue * 255 + 15) / 31) as u8);
+        rgba8.push(255);
+    }
+
+    Some(rgba8)
+}
+
 pub struct GLES1NativeContext {
     gl_ctx: GLContext,
     is_loaded: bool,
@@ -500,6 +536,36 @@ impl GLES for GLES1Native<'_> {
         type_: GLenum,
         pixels: *const GLvoid,
     ) {
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if format == gles11::RGB
+            && type_ == gles11::UNSIGNED_SHORT_5_6_5
+            && width >= 0
+            && height >= 0
+        {
+            /* The modern iOS Simulator's legacy GLES1 software renderer can
+             * reject RGB565 uploads, leaving Zenonia with a white texture.
+             * Expand them to RGBA8. This is simulator-only; physical devices
+             * retain the native RGB565 path. */
+            let rgba8 = expand_rgb565_to_rgba8(pixels, width, height);
+            if pixels.is_null() || rgba8.is_some() {
+                let converted_pixels = rgba8
+                    .as_ref()
+                    .map_or(std::ptr::null(), |data| data.as_ptr().cast());
+                gles11::TexImage2D(
+                    target,
+                    level,
+                    gles11::RGBA as GLint,
+                    width,
+                    height,
+                    border,
+                    gles11::RGBA,
+                    gles11::UNSIGNED_BYTE,
+                    converted_pixels,
+                );
+                return;
+            }
+        }
+
         if format == gles11::BGRA_EXT {
             // This is needed in order to avoid white screen issue on Android!
             // As per BGRA extension specs
@@ -520,7 +586,7 @@ impl GLES for GLES1Native<'_> {
             format,
             type_,
             pixels,
-        )
+        );
     }
     unsafe fn TexSubImage2D(
         &mut self,
@@ -534,9 +600,32 @@ impl GLES for GLES1Native<'_> {
         type_: GLenum,
         pixels: *const GLvoid,
     ) {
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if format == gles11::RGB
+            && type_ == gles11::UNSIGNED_SHORT_5_6_5
+            && !pixels.is_null()
+            && width > 0
+            && height > 0
+        {
+            if let Some(rgba8) = expand_rgb565_to_rgba8(pixels, width, height) {
+                gles11::TexSubImage2D(
+                    target,
+                    level,
+                    xoffset,
+                    yoffset,
+                    width,
+                    height,
+                    gles11::RGBA,
+                    gles11::UNSIGNED_BYTE,
+                    rgba8.as_ptr().cast(),
+                );
+                return;
+            }
+        }
+
         gles11::TexSubImage2D(
             target, level, xoffset, yoffset, width, height, format, type_, pixels,
-        )
+        );
     }
     unsafe fn CompressedTexImage2D(
         &mut self,
@@ -564,6 +653,67 @@ impl GLES for GLES1Native<'_> {
             data,
         ) {
             log_dbg!("Decoded PVRTC");
+            return;
+        }
+
+        #[cfg(all(target_os = "ios", target_abi = "sim"))]
+        if let Some(PalettedTextureFormat {
+            index_is_nibble,
+            palette_entry_format,
+            palette_entry_type,
+        }) = PalettedTextureFormat::get_info(internalformat)
+        {
+            /* The modern Simulator's legacy GLES1 software renderer does not
+             * reliably expose OES_compressed_paletted_texture. Use the same
+             * software decode path as touchHLE's working GLES1-on-GL2 backend. */
+            assert!(border == 0);
+            assert!(level == 0);
+
+            let palette_entry_size = match palette_entry_type {
+                gles11::UNSIGNED_BYTE => match palette_entry_format {
+                    gles11::RGB => 3,
+                    gles11::RGBA => 4,
+                    _ => unreachable!(),
+                },
+                gles11::UNSIGNED_SHORT_5_6_5
+                | gles11::UNSIGNED_SHORT_4_4_4_4
+                | gles11::UNSIGNED_SHORT_5_5_5_1 => 2,
+                _ => unreachable!(),
+            };
+            let palette_entry_count = if index_is_nibble { 16 } else { 256 };
+            let palette_size = palette_entry_size * palette_entry_count;
+            let index_count = width as usize * height as usize;
+            let indices_size = if index_is_nibble {
+                index_count.div_ceil(2)
+            } else {
+                index_count
+            };
+            assert_eq!(data.len(), palette_size + indices_size);
+            let (palette, indices) = data.split_at(palette_size);
+
+            let mut decoded = Vec::<u8>::with_capacity(palette_entry_size * index_count);
+            for i in 0..index_count {
+                let index = if index_is_nibble {
+                    (indices[i / 2] >> ((1 - (i % 2)) * 4)) & 0xf
+                } else {
+                    indices[i]
+                } as usize;
+                decoded.extend_from_slice(
+                    &palette[index * palette_entry_size..][..palette_entry_size],
+                );
+            }
+
+            self.TexImage2D(
+                target,
+                level,
+                palette_entry_format as _,
+                width,
+                height,
+                border,
+                palette_entry_format,
+                palette_entry_type,
+                decoded.as_ptr().cast(),
+            );
             return;
         }
 
@@ -765,6 +915,16 @@ impl GLES for GLES1Native<'_> {
         gles11::IsRenderbufferOES(renderbuffer)
     }
     unsafe fn BindFramebufferOES(&mut self, target: GLenum, framebuffer: GLuint) {
+        #[cfg(target_os = "ios")]
+        if framebuffer == 0 {
+            /* touchHLE's compositor uses framebuffer 0 as the window target,
+             * as it is on desktop GL. SDL's UIKit backend instead owns an
+             * explicit EAGL drawable FBO, so translate the abstract default
+             * target to the current context's drawable. */
+            UIKit_GL_BindCurrentDrawable();
+            return;
+        }
+
         gles11::BindFramebufferOES(target, framebuffer)
     }
     unsafe fn BindRenderbufferOES(&mut self, target: GLenum, renderbuffer: GLuint) {

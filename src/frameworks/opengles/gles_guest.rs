@@ -25,6 +25,8 @@ use crate::objc::nil;
 use crate::Environment;
 
 use std::slice::from_raw_parts;
+#[cfg(all(target_os = "ios", target_abi = "sim"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // These types are the same size in guest code (32-bit) and host code (64-bit).
 use crate::gles::gles11_raw::types::{
@@ -390,7 +392,20 @@ fn glViewport(env: &mut Environment, x: GLint, y: GLint, width: GLsizei, height:
     // and scale viewport appropriately
     let factor = env.options.scale_hack.get() as GLsizei;
     let (x, y) = (x * factor, y * factor);
-    let (width, height) = (width * factor, height * factor);
+    let (mut width, height) = (width * factor, height * factor);
+    if std::env::var_os("TOUCHHLE_ZENONIA_ULTRAWIDE").is_some()
+        && x == 0
+        && y == 0
+        && width == 480 * factor
+        && height == 320 * factor
+    {
+        let (host_width, host_height) = env.window().host_drawable_size();
+        let host_long = host_width.max(host_height);
+        let host_short = host_width.min(host_height).max(1);
+        width = ((height as i64 * host_long as i64 + host_short as i64 / 2) / host_short as i64)
+            as GLsizei;
+        width = width.clamp(480 * factor, 736 * factor);
+    }
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         gles.Viewport(x, y, width, height)
     })
@@ -717,6 +732,22 @@ fn glVertexPointer(
 
 // Drawing
 fn glDrawArrays(env: &mut Environment, mode: GLenum, first: GLint, count: GLsizei) {
+    #[cfg(all(target_os = "ios", target_abi = "sim"))]
+    {
+        static GUEST_DRAWS: AtomicUsize = AtomicUsize::new(0);
+        let draw = GUEST_DRAWS.fetch_add(1, Ordering::Relaxed) + 1;
+        // A guest stack trace walks and symbolises emulated frames on the
+        // render thread.  This was temporary transition instrumentation, but
+        // firing it at fixed draw counts can itself create a visible hitch.
+        // Keep it available for diagnostics without letting a normal
+        // Simulator game session pay that cost.
+        if std::env::var_os("TOUCHHLE_Z3_DRAW_STACK_TRACE").is_some()
+            && (draw == 300 || draw == 600)
+        {
+            echo!("Z3STACK guest_draw={draw} mode={mode:#x} first={first} count={count}");
+            env.stack_trace_current();
+        }
+    }
     with_ctx_and_mem(env, |gles, _mem| unsafe {
         let fog_state_backup = clamp_fog_state_values(gles);
         gles.DrawArrays(mode, first, count);
@@ -833,6 +864,22 @@ fn glOrthof(
     near: GLfloat,
     far: GLfloat,
 ) {
+    let (left, right) = if std::env::var_os("TOUCHHLE_ZENONIA_ULTRAWIDE").is_some()
+        && left == 0.0
+        && right == 480.0
+        && bottom == 0.0
+        && top == 320.0
+    {
+        let (host_width, host_height) = env.window().host_drawable_size();
+        let host_long = host_width.max(host_height);
+        let host_short = host_width.min(host_height).max(1);
+        let wide = ((320_u64 * host_long as u64 + host_short as u64 / 2) / host_short as u64)
+            .clamp(480, 736) as GLfloat;
+        let extra = (wide - 480.0) * 0.5;
+        (-extra, 480.0 + extra)
+    } else {
+        (left, right)
+    };
     with_ctx_and_mem(env, |gles, _mem| {
         unsafe { gles.Orthof(left, right, bottom, top, near, far) };
     });

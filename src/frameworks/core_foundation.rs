@@ -24,6 +24,7 @@ pub mod cf_dictionary;
 pub mod cf_locale;
 pub mod cf_number;
 pub mod cf_preferences;
+pub mod cf_read_stream;
 pub mod cf_run_loop;
 pub mod cf_run_loop_timer;
 pub mod cf_socket;
@@ -37,6 +38,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
     path: "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
     aliases: &[],
     class_exports: &[
+        cf_read_stream::CLASSES,
         cf_run_loop_timer::CLASSES, // Special internal classes.
         cf_uuid::CLASSES,
     ],
@@ -48,6 +50,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         cf_number::CONSTANTS,
         cf_preferences::CONSTANTS,
         cf_run_loop::CONSTANTS,
+        cf_url::CONSTANTS,
     ],
     function_exports: &[
         FUNCTIONS,
@@ -59,6 +62,7 @@ pub const DYLIB: crate::dyld::HostDylib = crate::dyld::HostDylib {
         cf_locale::FUNCTIONS,
         cf_number::FUNCTIONS,
         cf_preferences::FUNCTIONS,
+        cf_read_stream::FUNCTIONS,
         cf_run_loop::FUNCTIONS,
         cf_run_loop_timer::FUNCTIONS,
         cf_string::FUNCTIONS,

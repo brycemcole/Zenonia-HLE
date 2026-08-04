@@ -30,6 +30,12 @@ const kAudioServicesSystemSoundUnspecifiedError: OSStatus = -1500;
 
 const INITIAL_SYSTEM_SOUND_ID: SystemSoundID = 0x1001;
 
+#[cfg(target_os = "ios")]
+extern "C" {
+    #[link_name = "AudioServicesPlaySystemSound"]
+    fn host_audio_services_play_system_sound(system_sound_id: SystemSoundID);
+}
+
 struct SystemSoundData {
     al_source: ALuint,
     al_buffer: ALuint,
@@ -141,6 +147,11 @@ fn AudioServicesGetProperty(
 
 fn AudioServicesPlaySystemSound(env: &mut Environment, sys_sound_id: SystemSoundID) {
     if sys_sound_id == kSystemSoundID_Vibrate {
+        #[cfg(target_os = "ios")]
+        unsafe {
+            host_audio_services_play_system_sound(kSystemSoundID_Vibrate);
+        }
+        #[cfg(not(target_os = "ios"))]
         log!("TODO: vibration (AudioServicesPlaySystemSound)");
     } else {
         let (state, context) =

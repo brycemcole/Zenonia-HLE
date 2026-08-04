@@ -39,11 +39,14 @@ pub const DEFAULT_OPTIONS_FILE: &str = "touchHLE_default_options.txt";
 /// Resources directory. If touchHLE is not located in a .app bundle, return
 /// [None].
 #[allow(dead_code)]
-fn get_macos_bundled_resources_path() -> Option<PathBuf> {
+fn get_bundled_resources_path() -> Option<PathBuf> {
+    let base_path = PathBuf::from(sdl2::filesystem::base_path().ok()?);
+    if std::env::consts::OS == "ios" {
+        return Some(base_path);
+    }
     if std::env::consts::OS != "macos" {
         return None;
     }
-    let base_path = PathBuf::from(sdl2::filesystem::base_path().ok()?);
     if base_path.file_name().is_some_and(|p| p == "Resources") {
         Some(base_path)
     } else {
@@ -70,7 +73,7 @@ impl ResourceFile {
             // On other OSes, resources are accessed as ordinary files.
             #[cfg(not(target_os = "android"))]
             file: {
-                let base_path = get_macos_bundled_resources_path();
+                let base_path = get_bundled_resources_path();
                 // When not in a bundle, look in the current directory.
                 let path = base_path.as_deref().unwrap_or(Path::new(".")).join(path);
                 std::fs::File::open(path).map_err(|e| e.to_string())?
@@ -89,7 +92,8 @@ impl std::fmt::Debug for ResourceFile {
 
 /// Whether various resources are in user-accessible files. If they aren't,
 /// touchHLE has to be able to display their license terms.
-pub const RESOURCES_ARE_EXTERNAL_FILES: bool = cfg!(not(target_os = "android"));
+pub const RESOURCES_ARE_EXTERNAL_FILES: bool =
+    cfg!(not(any(target_os = "android", target_os = "ios")));
 
 /// Name of the directory where the user can put apps if they want them to
 /// appear in the app picker.
@@ -136,10 +140,19 @@ pub fn user_data_base_path() -> Cow<'static, Path> {
     }
     #[cfg(not(target_os = "android"))]
     {
+        #[cfg(target_os = "ios")]
+        {
+            let path = sdl2::filesystem::pref_path("touchhle.org", "Zenonia3Modern")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| std::env::temp_dir());
+            let _ = std::fs::create_dir_all(&path);
+            return Cow::from(path);
+        }
+
         // When touchHLE is run from a .app bundle on macOS, the user might not
         // be able to control the current directory, so user data needs to go in
         // a standard location.
-        if get_macos_bundled_resources_path().is_some() {
+        if get_bundled_resources_path().is_some() {
             return Cow::from(PathBuf::from(
                 sdl2::filesystem::pref_path("touchhle.org", "touchHLE").unwrap(),
             ));

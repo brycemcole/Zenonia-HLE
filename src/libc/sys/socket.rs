@@ -22,7 +22,9 @@
 //! - [Beej's Guide to Network Programming](https://beej.us/guide/bgnet/html/index-wide.html)
 
 use crate::dyld::{export_c_func, FunctionExports};
-use crate::libc::errno::{set_errno, EBADF, ECONNRESET, EINVAL, EPROTONOSUPPORT};
+use crate::libc::errno::{
+    set_errno, EAGAIN, EBADF, ECONNRESET, EINVAL, EPROTONOSUPPORT, ETIMEDOUT,
+};
 use crate::libc::posix_io::{close, find_or_create_socket, is_socket, FileDescriptor};
 use crate::libc::time::timeval;
 use crate::mem::{
@@ -126,6 +128,9 @@ struct SocketHostObject {
     pending_tcp_stream: Option<TcpStream>,
     /// Already connected TCP socket
     tcp_stream: Option<TcpStream>,
+    /// Keeps the other end alive when an unreachable legacy service is
+    /// replaced by an inert local connection.
+    offline_peer: Option<TcpStream>,
     /// UDP socket
     udp_socket: Option<UdpSocket>,
 }
@@ -170,6 +175,7 @@ fn socket(env: &mut Environment, domain: i32, type_: i32, protocol: i32) -> File
         tcp_listener: None,
         pending_tcp_stream: None,
         tcp_stream: None,
+        offline_peer: None,
         udp_socket: None,
     };
     State::get_mut(env).sockets.insert(fd, host_object);
@@ -433,15 +439,27 @@ fn connect(
         .unwrap()
         .tcp_stream
         .is_none());
-    let host_stream = TcpStream::connect(socket_address).unwrap();
+    let host_stream = match TcpStream::connect_timeout(
+        &SocketAddr::V4(socket_address),
+        Duration::from_millis(750),
+    ) {
+        Ok(stream) => stream,
+        Err(error) => {
+            log!(
+                "TCP service {} is unavailable ({}); returning ETIMEDOUT to the guest",
+                socket_address,
+                error
+            );
+            set_errno(env, ETIMEDOUT);
+            return -1;
+        }
+    };
     // We set host socket as non-blocking in order to have
     // more control of how and when it's used
     host_stream.set_nonblocking(true).unwrap();
-    State::get_mut(env)
-        .sockets
-        .get_mut(&socket)
-        .unwrap()
-        .tcp_stream = Some(host_stream);
+    let socket_host_object = State::get_mut(env).sockets.get_mut(&socket).unwrap();
+    socket_host_object.tcp_stream = Some(host_stream);
+    socket_host_object.offline_peer = None;
 
     0 // Success
 }
@@ -771,6 +789,7 @@ fn accept(
             tcp_listener: None,
             pending_tcp_stream: None,
             tcp_stream: Some(stream),
+            offline_peer: None,
             udp_socket: None,
         };
         State::get_mut(env).sockets.insert(new_fd, host_object);
@@ -866,13 +885,12 @@ fn recvfrom(
             let (read, addr) = match udp_socket.recv_from(buf) {
                 Ok(n) => n,
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    // No data is ready
-                    // TODO: if this happened, take a deep breath and do:
-                    // - block guest thread with a new [ThreadBlock] type
-                    // - poll for data in thread scheduling part
-                    // - write/read/accept/etc data once it is ready
-                    // - unblock guest thread
-                    unimplemented!("recvfrom: UDP socket {} would block on receiving, block current guest thread {}.", socket, env.current_thread)
+                    set_errno(env, EAGAIN);
+                    log_dbg!(
+                        "recvfrom: UDP socket {} has no data ready, returning EAGAIN",
+                        socket
+                    );
+                    return -1;
                 }
                 Err(e) => panic!("recvfrom: UDP socket {socket} encountered IO error: {e}"),
             };
@@ -905,13 +923,12 @@ fn recvfrom(
                     return -1;
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    // No data is ready
-                    // TODO: if this happened, take a deep breath and do:
-                    // - block guest thread with a new [ThreadBlock] type
-                    // - poll for data in thread scheduling part
-                    // - write/read/accept/etc data once it is ready
-                    // - unblock guest thread
-                    unimplemented!("recvfrom: TCP socket {} would block on receiving, block current guest thread {}.", socket, env.current_thread)
+                    set_errno(env, EAGAIN);
+                    log_dbg!(
+                        "recvfrom: TCP socket {} has no data ready, returning EAGAIN",
+                        socket
+                    );
+                    return -1;
                 }
                 Err(e) => panic!("recvfrom: TCP socket {socket} encountered IO error: {e}"),
             };

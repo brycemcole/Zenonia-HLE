@@ -25,7 +25,9 @@ use sdl2_sys::SDL_PowerState;
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::f32::consts::{FRAC_PI_2, PI};
+use std::fs;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
@@ -131,6 +133,60 @@ pub enum FingerId {
     DpadToTouch,
 }
 pub type Coords = (f32, f32);
+const MINIMUM_GUEST_TOUCH_HOLD: Duration = Duration::from_millis(50);
+
+fn touch_up_is_due(
+    current_batch: u64,
+    now: Instant,
+    (down_batch, down_at): (u64, Instant),
+) -> bool {
+    down_batch != current_batch && now.duration_since(down_at) >= MINIMUM_GUEST_TOUCH_HOLD
+}
+
+fn map_window_to_guest(
+    (in_x, in_y): Coords,
+    (viewport_x, viewport_y, viewport_width, viewport_height): (u32, u32, u32, u32),
+    rotation_matrix: Matrix<2>,
+    (guest_width, guest_height): (u32, u32),
+) -> Coords {
+    // Normalize around the centre of the exact rectangle used by the renderer.
+    let x = (in_x - viewport_x as f32) / viewport_width as f32 - 0.5;
+    let y = (in_y - viewport_y as f32) / viewport_height as f32 - 0.5;
+    let [x, y] = rotation_matrix.inverse().unwrap().transform([x, y]);
+    (
+        ((x + 0.5) * guest_width as f32).round(),
+        ((y + 0.5) * guest_height as f32).round(),
+    )
+}
+
+#[cfg(test)]
+fn map_guest_to_window(
+    (guest_x, guest_y): Coords,
+    (viewport_x, viewport_y, viewport_width, viewport_height): (u32, u32, u32, u32),
+    rotation_matrix: Matrix<2>,
+    (guest_width, guest_height): (u32, u32),
+) -> Coords {
+    let x = guest_x / guest_width as f32 - 0.5;
+    let y = guest_y / guest_height as f32 - 0.5;
+    let [x, y] = rotation_matrix.transform([x, y]);
+    (
+        viewport_x as f32 + (x + 0.5) * viewport_width as f32,
+        viewport_y as f32 + (y + 0.5) * viewport_height as f32,
+    )
+}
+
+#[cfg(target_os = "ios")]
+type NativeTouchPollFn =
+    unsafe extern "C" fn(*mut i32, *mut i64, *mut f32, *mut f32, *mut f64) -> i32;
+
+#[cfg(target_os = "ios")]
+type NativeTouchReportFn = unsafe extern "C" fn(f32, f32, f32, f32);
+
+#[cfg(target_os = "ios")]
+struct NativeTouchBridge {
+    poll: NativeTouchPollFn,
+    report: Option<NativeTouchReportFn>,
+}
 
 struct DpadState {
     left: bool,
@@ -216,6 +272,26 @@ pub struct Window {
     window: sdl2::video::Window,
     event_pump: sdl2::EventPump,
     event_queue: VecDeque<Event>,
+    /// Down events are made observable for at least one guest run-loop turn
+    /// and 50 ms before their matching up event is released. Old games often
+    /// sample touch state once per rendered frame, so draining both together
+    /// makes a normal quick tap disappear.
+    guest_event_batch: u64,
+    touch_down_delivery: HashMap<FingerId, (u64, Instant)>,
+    #[cfg(target_os = "ios")]
+    native_touch_bridge: Option<NativeTouchBridge>,
+    /// Optional native-test taps, encoded as `delay_ms,x,y;...` in
+    /// TOUCHHLE_SCRIPTED_TAPS. Guest coordinates make this independent of
+    /// window scaling and orientation. The variable is never set by the iOS
+    /// launcher.
+    scripted_taps: VecDeque<(Instant, Coords)>,
+    /// Optional test-only command file. Each appended line is `x,y` in guest
+    /// coordinates and is consumed once. This lets a Simulator test advance
+    /// one confirmed screen at a time instead of relying on fragile delays.
+    scripted_tap_file: Option<PathBuf>,
+    scripted_tap_file_consumed: usize,
+    scripted_tap_file_last_checked: Instant,
+    scripted_tap_file_releases: VecDeque<(Instant, Coords)>,
     last_polled: Instant,
     /// Separate queue for extremely high-priority events (e.g. app about to
     /// terminate).
@@ -298,6 +374,12 @@ impl Window {
         let device_orientation = options.initial_orientation;
         let fullscreen = options.fullscreen;
 
+        // The Zenonia launcher supports one deliberate orientation. Setting
+        // the SDL hint before window creation keeps UIKit, SDL and the guest's
+        // initial rotation in agreement instead of relying on a later relayout.
+        #[cfg(target_os = "ios")]
+        set_sdl2_orientation(device_orientation);
+
         let mut window = if Self::rotatable_fullscreen() {
             // Without this, SDL will force fullscreen mode to be portrait.
             set_sdl2_orientation(device_orientation);
@@ -329,6 +411,34 @@ impl Window {
                 .build()
                 .unwrap();
             window
+        };
+
+        #[cfg(target_os = "ios")]
+        let native_touch_bridge = unsafe {
+            unsafe extern "C" {
+                fn dlsym(
+                    handle: *mut std::ffi::c_void,
+                    symbol: *const std::ffi::c_char,
+                ) -> *mut std::ffi::c_void;
+            }
+            const RTLD_DEFAULT: *mut std::ffi::c_void = (-2_isize) as *mut std::ffi::c_void;
+            let symbol = dlsym(RTLD_DEFAULT, c"ZenoniaAdoptSDLWindow".as_ptr());
+            if !symbol.is_null() {
+                let adopt: unsafe extern "C" fn() = std::mem::transmute(symbol);
+                adopt();
+            }
+
+            let poll_symbol = dlsym(RTLD_DEFAULT, c"ZenoniaPollNativeTouchEvent".as_ptr());
+            let report_symbol = dlsym(RTLD_DEFAULT, c"ZenoniaReportMappedTouch".as_ptr());
+            if poll_symbol.is_null() {
+                None
+            } else {
+                echo!("Using the native iOS touch bridge.");
+                Some(NativeTouchBridge {
+                    poll: std::mem::transmute(poll_symbol),
+                    report: (!report_symbol.is_null()).then(|| std::mem::transmute(report_symbol)),
+                })
+            }
         };
 
         if env::consts::OS == "android" {
@@ -363,12 +473,41 @@ impl Window {
         #[cfg(target_os = "macos")]
         let max_height = window.size().1;
 
+        let scripted_start = Instant::now();
+        let scripted_taps = env::var("TOUCHHLE_SCRIPTED_TAPS")
+            .ok()
+            .into_iter()
+            .flat_map(|script| {
+                script
+                    .split(';')
+                    .filter_map(|tap| {
+                        let mut parts = tap.split(',');
+                        let delay_ms = parts.next()?.parse::<u64>().ok()?;
+                        let x = parts.next()?.parse::<f32>().ok()?;
+                        let y = parts.next()?.parse::<f32>().ok()?;
+                        (parts.next().is_none())
+                            .then_some((scripted_start + Duration::from_millis(delay_ms), (x, y)))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let scripted_tap_file = env::var_os("TOUCHHLE_SCRIPTED_TAP_FILE").map(PathBuf::from);
+
         let mut window = Window {
             _sdl_ctx: sdl_ctx,
             video_ctx,
             window,
             event_pump,
             event_queue: VecDeque::new(),
+            guest_event_batch: 0,
+            touch_down_delivery: HashMap::new(),
+            #[cfg(target_os = "ios")]
+            native_touch_bridge,
+            scripted_taps,
+            scripted_tap_file,
+            scripted_tap_file_consumed: 0,
+            scripted_tap_file_last_checked: scripted_start - Duration::from_secs(1),
+            scripted_tap_file_releases: VecDeque::new(),
             last_polled: Instant::now() - Duration::from_secs(1),
             high_priority_event: None,
             enable_event_polling: true,
@@ -425,6 +564,25 @@ impl Window {
     ///
     /// Since polling can be quite expensive, this function will skip it if it
     /// was called too recently.
+    fn transform_input_coords(&self, input: Coords, independent_of_viewport: bool) -> Coords {
+        let viewport = if independent_of_viewport {
+            let (width, height) = size_for_orientation(
+                self.device_family,
+                self.device_orientation,
+                NonZeroU32::new(1).unwrap(),
+            );
+            (0, 0, width, height)
+        } else {
+            self.viewport()
+        };
+        map_window_to_guest(
+            input,
+            viewport,
+            self.rotation_matrix(),
+            self.size_unrotated_unscaled(),
+        )
+    }
+
     pub fn poll_for_events(&mut self, options: &Options) {
         assert!(self.on_main_stack);
         let now = Instant::now();
@@ -434,34 +592,126 @@ impl Window {
         }
         self.last_polled = now;
 
-        fn transform_input_coords(
-            window: &Window,
-            (in_x, in_y): (f32, f32),
-            independent_of_viewport: bool,
-        ) -> (f32, f32) {
-            let (vx, vy, vw, vh) = if independent_of_viewport {
-                let (width, height) = size_for_orientation(
-                    window.device_family,
-                    window.device_orientation,
-                    NonZeroU32::new(1).unwrap(),
+        #[cfg(target_os = "ios")]
+        if let Some(bridge) = &self.native_touch_bridge {
+            let poll = bridge.poll;
+            let report = bridge.report;
+            let (drawable_width, drawable_height) = self.window.drawable_size();
+            loop {
+                let mut kind = 0_i32;
+                let mut finger_id = 0_i64;
+                let mut normalized_x = 0.0_f32;
+                let mut normalized_y = 0.0_f32;
+                let mut timestamp = 0.0_f64;
+                let available = unsafe {
+                    poll(
+                        &mut kind,
+                        &mut finger_id,
+                        &mut normalized_x,
+                        &mut normalized_y,
+                        &mut timestamp,
+                    )
+                };
+                if available == 0 {
+                    break;
+                }
+
+                let normalized_x = normalized_x.clamp(0.0, 1.0);
+                let normalized_y = normalized_y.clamp(0.0, 1.0);
+                let coords = self.transform_input_coords(
+                    (
+                        normalized_x * drawable_width as f32,
+                        normalized_y * drawable_height as f32,
+                    ),
+                    false,
                 );
-                (0, 0, width, height)
-            } else {
-                window.viewport()
-            };
-            // normalize to unit square centred on origin
-            let x = (in_x - vx as f32) / vw as f32 - 0.5;
-            let y = (in_y - vy as f32) / vh as f32 - 0.5;
-            // rotate
-            let matrix = window.rotation_matrix().inverse().unwrap();
-            let [x, y] = matrix.transform([x, y]);
-            // back to pixels
-            let (out_w, out_h) = window.size_unrotated_unscaled();
-            let out_x = (x + 0.5) * out_w as f32;
-            let out_y = (y + 0.5) * out_h as f32;
-            // Round to match touch precision of official devices.
-            (out_x.round(), out_y.round())
+                if let Some(report) = report {
+                    unsafe { report(normalized_x, normalized_y, coords.0, coords.1) };
+                }
+                let touches = HashMap::from([(FingerId::Touch(finger_id), coords)]);
+                let event = match kind {
+                    0 => Event::TouchesDown(touches),
+                    1 => Event::TouchesMove(touches),
+                    2 => Event::TouchesUp(touches),
+                    _ => {
+                        log!("Ignoring unknown native touch kind {kind} at {timestamp}.");
+                        continue;
+                    }
+                };
+                self.event_queue.push_back(event);
+            }
         }
+
+        if now.duration_since(self.scripted_tap_file_last_checked) >= Duration::from_millis(250) {
+            self.scripted_tap_file_last_checked = now;
+            if let Some(path) = &self.scripted_tap_file {
+                if let Ok(contents) = fs::read_to_string(path) {
+                    let lines: Vec<_> = contents.lines().collect();
+                    if lines.len() < self.scripted_tap_file_consumed {
+                        self.scripted_tap_file_consumed = 0;
+                    }
+                    for line in &lines[self.scripted_tap_file_consumed..] {
+                        let mut parts = line.split(',');
+                        let coords = parts
+                            .next()
+                            .and_then(|x| x.trim().parse::<f32>().ok())
+                            .zip(parts.next().and_then(|y| y.trim().parse::<f32>().ok()))
+                            .filter(|_| parts.next().is_none());
+                        if let Some(coords) = coords {
+                            echo!("Scripted tap-file command queued at {:?}.", coords);
+                            self.event_queue
+                                .push_back(Event::TouchesDown(HashMap::from([(
+                                    FingerId::Touch(1),
+                                    coords,
+                                )])));
+                            self.scripted_tap_file_releases
+                                .push_back((now + Duration::from_millis(100), coords));
+                        } else {
+                            echo!("Ignoring invalid scripted tap-file command: {:?}.", line);
+                        }
+                    }
+                    self.scripted_tap_file_consumed = lines.len();
+                    // Test-only acknowledgement beside the command file. It
+                    // distinguishes a bad hitbox from a starved host event
+                    // loop without changing normal device behavior.
+                    let _ = fs::write(
+                        path.with_extension("consumed"),
+                        self.scripted_tap_file_consumed.to_string(),
+                    );
+                }
+            }
+        }
+
+        while self
+            .scripted_tap_file_releases
+            .front()
+            .is_some_and(|(scheduled, _)| *scheduled <= now)
+        {
+            let (_, coords) = self.scripted_tap_file_releases.pop_front().unwrap();
+            self.event_queue.push_back(Event::TouchesUp(HashMap::from([(
+                FingerId::Touch(1),
+                coords,
+            )])));
+        }
+
+        while self
+            .scripted_taps
+            .front()
+            .is_some_and(|(scheduled, _)| *scheduled <= now)
+        {
+            let (_, coords) = self.scripted_taps.pop_front().unwrap();
+            echo!("Scripted native-test tap queued at {:?}.", coords);
+            self.event_queue
+                .push_back(Event::TouchesDown(HashMap::from([(
+                    FingerId::VirtualCursor,
+                    coords,
+                )])));
+            self.event_queue.push_back(Event::TouchesUp(HashMap::from([(
+                FingerId::VirtualCursor,
+                coords,
+            )])));
+        }
+
         fn transform_virt_accel_coords(window: &Window, (in_x, in_y): (i32, i32)) -> (f32, f32) {
             let (_, _, vw, vh) = window.viewport();
             let out_x = ((in_x as f32 / vw as f32) * 2.0 - 1.0).clamp(-1.0, 1.0);
@@ -542,7 +792,8 @@ impl Window {
                 _ => {}
             }
 
-            self.event_queue.push_back(match event {
+            let mut followup_event = None;
+            let mapped_event = match event {
                 E::Quit { .. } => Event::Quit,
                 E::MouseButtonDown {
                     x,
@@ -550,14 +801,14 @@ impl Window {
                     mouse_btn: MouseButton::Left,
                     ..
                 } => {
-                    let coords = transform_input_coords(self, (x as f32, y as f32), false);
+                    let coords = self.transform_input_coords((x as f32, y as f32), false);
                     log_dbg!("MouseButtonDown x {}, y {}, coords {:?}", x, y, coords);
                     Event::TouchesDown(HashMap::from([(FingerId::Mouse, coords)]))
                 }
                 E::MouseMotion {
                     x, y, mousestate, ..
                 } if mousestate.left() => {
-                    let coords = transform_input_coords(self, (x as f32, y as f32), false);
+                    let coords = self.transform_input_coords((x as f32, y as f32), false);
                     log_dbg!("MouseMotion x {}, y {}, coords {:?}", x, y, coords);
                     Event::TouchesMove(HashMap::from([(FingerId::Mouse, coords)]))
                 }
@@ -567,7 +818,7 @@ impl Window {
                     mouse_btn: MouseButton::Left,
                     ..
                 } => {
-                    let coords = transform_input_coords(self, (x as f32, y as f32), false);
+                    let coords = self.transform_input_coords((x as f32, y as f32), false);
                     log_dbg!("MouseButtonUp x {}, y {}, coords {:?}", x, y, coords);
                     Event::TouchesUp(HashMap::from([(FingerId::Mouse, coords)]))
                 }
@@ -629,7 +880,7 @@ impl Window {
                         }
 
                         // Final coords: center + movement
-                        let coords = transform_input_coords(self, (cx + dx, cy + dy), true);
+                        let coords = self.transform_input_coords((cx + dx, cy + dy), true);
 
                         // Send TouchDown if any dpad is held, TouchUp if none
                         let any_held = self.dpad_state.left
@@ -657,14 +908,14 @@ impl Window {
                         };
                         match event {
                             E::ControllerButtonUp { .. } => {
-                                let coords = transform_input_coords(self, (x, y), true);
+                                let coords = self.transform_input_coords((x, y), true);
                                 Event::TouchesUp(HashMap::from([(
                                     FingerId::ButtonToTouch(button),
                                     coords,
                                 )]))
                             }
                             E::ControllerButtonDown { .. } => {
-                                let coords = transform_input_coords(self, (x, y), true);
+                                let coords = self.transform_input_coords((x, y), true);
                                 Event::TouchesDown(HashMap::from([(
                                     FingerId::ButtonToTouch(button),
                                     coords,
@@ -683,8 +934,7 @@ impl Window {
                         || axis == sdl2::controller::Axis::LeftY
                     {
                         let (stick_x, stick_y, _) = self.get_controller_stick(options, true);
-                        let coords = transform_input_coords(
-                            self,
+                        let coords = self.transform_input_coords(
                             (
                                 x + ((stick_x + 1.0) / 2.0) * w,
                                 y + ((stick_y + 1.0) / 2.0) * h,
@@ -713,6 +963,15 @@ impl Window {
                     }
                 }
                 E::AppWillEnterBackground { .. } => {
+                    #[cfg(target_os = "ios")]
+                    {
+                        log!("Ignoring host app-will-resign-active event; iOS manages suspension.");
+                        continue;
+                    }
+                    if env::var_os("TOUCHHLE_NATIVE_TEST_BACKGROUND").is_some() {
+                        echo!("Ignoring app background event for native compatibility test.");
+                        continue;
+                    }
                     log!("Received app-will-resign-active event.");
                     assert!(self.high_priority_event.is_none());
                     self.high_priority_event = Some(Event::AppWillResignActive);
@@ -751,6 +1010,13 @@ impl Window {
                     y,
                     ..
                 } => {
+                    #[cfg(target_os = "ios")]
+                    if self.native_touch_bridge.is_some() {
+                        // The overlay is tied to the compositor's real UIKit
+                        // bounds. SDL's parallel normalized event would be a
+                        // duplicate and can use stale post-relayout geometry.
+                        continue;
+                    }
                     log_dbg!("Starting multi-touch for {:?}", event);
                     // To implement multi-touch we accumulate here same touch
                     // events at the same timestamp. This is consistent with
@@ -759,7 +1025,7 @@ impl Window {
                     // TODO: handle out of order touches
                     let curr_timestamp = timestamp;
                     let abs_coords = finger_absolute_coords(self, (x, y));
-                    let coords = transform_input_coords(self, abs_coords, false);
+                    let coords = self.transform_input_coords(abs_coords, false);
                     log_dbg!("Finger event x {}, y {}, coords {:?}", x, y, coords);
                     let mut map = HashMap::from([(FingerId::Touch(finger_id), coords)]);
                     while let Some(next) = self.event_pump.poll_event() {
@@ -790,7 +1056,7 @@ impl Window {
                                 ..
                             } if timestamp == curr_timestamp && next.is_same_kind_as(&event) => {
                                 let abs_coords = finger_absolute_coords(self, (x, y));
-                                let coords = transform_input_coords(self, abs_coords, false);
+                                let coords = self.transform_input_coords(abs_coords, false);
                                 map.insert(FingerId::Touch(finger_id), coords);
                             }
                             E::MultiGesture { timestamp, .. } if timestamp == curr_timestamp => {
@@ -814,6 +1080,25 @@ impl Window {
                         E::FingerDown { .. } => Event::TouchesDown(map),
                         _ => unreachable!(),
                     }
+                }
+                E::KeyDown {
+                    keycode: Some(sdl2::keyboard::Keycode::F11),
+                    repeat: false,
+                    ..
+                } => {
+                    // Some macOS automation paths deliver mouse-down to SDL
+                    // without the matching mouse-up. F11 completes that tap at
+                    // the current cursor position so menu controls do not stay
+                    // visually pressed forever.
+                    let mouse = self.event_pump.mouse_state();
+                    let coords =
+                        self.transform_input_coords((mouse.x() as f32, mouse.y() as f32), false);
+                    echo!("F11 synthetic tap queued at {:?}.", coords);
+                    followup_event = Some(Event::TouchesUp(HashMap::from([(
+                        FingerId::VirtualCursor,
+                        coords,
+                    )])));
+                    Event::TouchesDown(HashMap::from([(FingerId::VirtualCursor, coords)]))
                 }
                 E::KeyDown {
                     keycode: Some(sdl2::keyboard::Keycode::F12),
@@ -843,7 +1128,11 @@ impl Window {
                     Event::TextInput(TextInputEvent::Text(text))
                 }
                 _ => continue,
-            })
+            };
+            self.event_queue.push_back(mapped_event);
+            if let Some(event) = followup_event {
+                self.event_queue.push_back(event);
+            }
         }
 
         if controller_updated {
@@ -852,15 +1141,15 @@ impl Window {
             self.event_queue
                 .push_back(match (pressed, pressed_changed, moved) {
                     (true, true, _) => {
-                        let coords = transform_input_coords(self, (new_x, new_y), false);
+                        let coords = self.transform_input_coords((new_x, new_y), false);
                         Event::TouchesDown(HashMap::from([(FingerId::VirtualCursor, coords)]))
                     }
                     (false, true, _) => {
-                        let coords = transform_input_coords(self, (new_x, new_y), false);
+                        let coords = self.transform_input_coords((new_x, new_y), false);
                         Event::TouchesUp(HashMap::from([(FingerId::VirtualCursor, coords)]))
                     }
                     (true, _, true) => {
-                        let coords = transform_input_coords(self, (new_x, new_y), false);
+                        let coords = self.transform_input_coords((new_x, new_y), false);
                         Event::TouchesMove(HashMap::from([(FingerId::VirtualCursor, coords)]))
                     }
                     _ => return,
@@ -868,12 +1157,75 @@ impl Window {
         }
     }
 
+    /// Mark the beginning of one UIKit/run-loop input delivery pass.
+    pub fn begin_guest_event_batch(&mut self) {
+        self.guest_event_batch = self.guest_event_batch.wrapping_add(1);
+    }
+
     /// Pop an event from the queue (in FIFO order, except for high priority
-    /// events)
+    /// events). A touch-up is held until the guest has had both a distinct
+    /// run-loop pass and at least 50 ms to observe the preceding touch-down.
     pub fn pop_event(&mut self) -> Option<Event> {
-        self.high_priority_event
-            .take()
-            .or_else(|| self.event_queue.pop_front())
+        if let Some(event) = self.high_priority_event.take() {
+            return Some(event);
+        }
+
+        let should_defer_touch_up = match self.event_queue.front() {
+            Some(Event::TouchesUp(touches)) => touches.keys().any(|finger| {
+                self.touch_down_delivery
+                    .get(finger)
+                    .is_some_and(|delivery| {
+                        !touch_up_is_due(self.guest_event_batch, Instant::now(), *delivery)
+                    })
+            }),
+            _ => false,
+        };
+        if should_defer_touch_up {
+            return None;
+        }
+
+        let event = self.event_queue.pop_front()?;
+        match &event {
+            Event::TouchesDown(touches) => {
+                let delivered_at = Instant::now();
+                for finger in touches.keys() {
+                    self.touch_down_delivery
+                        .insert(*finger, (self.guest_event_batch, delivered_at));
+                }
+            }
+            Event::TouchesUp(touches) => {
+                for finger in touches.keys() {
+                    self.touch_down_delivery.remove(finger);
+                }
+            }
+            _ => {}
+        }
+        Some(event)
+    }
+
+    /// Return the next time a deliberately deferred touch-up should wake the
+    /// guest run loop. Without this deadline, a quick native tap can deliver
+    /// its touch-down, leave its touch-up at the front of the queue, and then
+    /// sleep forever when the app has no unrelated timer pending.
+    pub fn next_deferred_touch_due(&self) -> Option<Instant> {
+        let Some(Event::TouchesUp(touches)) = self.event_queue.front() else {
+            return None;
+        };
+        let now = Instant::now();
+        touches
+            .keys()
+            .filter_map(|finger| self.touch_down_delivery.get(finger))
+            .map(|(down_batch, down_at)| {
+                let time_due = *down_at + MINIMUM_GUEST_TOUCH_HOLD;
+                if *down_batch == self.guest_event_batch && time_due < now {
+                    // A separate guest event batch is also required. Waking
+                    // immediately starts that batch without adding more delay.
+                    now
+                } else {
+                    time_due
+                }
+            })
+            .max()
     }
 
     fn controller_added(&mut self, joystick_idx: u32) {
@@ -1280,56 +1632,69 @@ impl Window {
             return;
         }
 
-        if !self.fullscreen && !Self::rotatable_fullscreen() {
-            let (width, height) = if Self::rotatable_fullscreen() {
+        #[cfg(target_os = "ios")]
+        {
+            log!(
+                "Ignoring guest rotation request {:?}; the native iOS host is locked to {:?}.",
+                new_orientation,
+                self.device_orientation
+            );
+            return;
+        }
+
+        #[cfg(not(target_os = "ios"))]
+        {
+            if !self.fullscreen && !Self::rotatable_fullscreen() {
+                let (width, height) = if Self::rotatable_fullscreen() {
+                    set_sdl2_orientation(new_orientation);
+                    rotate_fullscreen_size(new_orientation, self.window.size())
+                } else {
+                    size_for_orientation(self.device_family, new_orientation, self.scale_hack)
+                };
+
+                // macOS quirk: when resizing the window, the new framebuffer's size
+                // is apparently max(new_size, old_size) in each dimension, but the
+                // viewport is positioned wrong on the y axis for some reason, so we
+                // need to apply an offset.
+                // Recreating the OpenGL context was an alternative workaround, but
+                // that apparently stops other OpenGL contexts drawing to the
+                // framebuffer!
+                #[cfg(target_os = "macos")]
+                {
+                    let (_old_width, old_height) = self.window.size();
+                    self.max_height = self.max_height.max(old_height).max(height);
+                    self.viewport_y_offset = self.max_height - height;
+                }
+
+                self.window.set_size(width, height).unwrap();
+            }
+
+            if Self::rotatable_fullscreen() {
                 set_sdl2_orientation(new_orientation);
-                rotate_fullscreen_size(new_orientation, self.window.size())
-            } else {
-                size_for_orientation(self.device_family, new_orientation, self.scale_hack)
-            };
-
-            // macOS quirk: when resizing the window, the new framebuffer's size
-            // is apparently max(new_size, old_size) in each dimension, but the
-            // viewport is positioned wrong on the y axis for some reason, so we
-            // need to apply an offset.
-            // Recreating the OpenGL context was an alternative workaround, but
-            // that apparently stops other OpenGL contexts drawing to the
-            // framebuffer!
-            #[cfg(target_os = "macos")]
-            {
-                let (_old_width, old_height) = self.window.size();
-                self.max_height = self.max_height.max(old_height).max(height);
-                self.viewport_y_offset = self.max_height - height;
+                // Hack: from reading SDL2's source code, it seems that SDL2 will
+                // only re-do the orientation when changing whether a window is
+                // "resizeable" (can be rotated). You can't set the resizeable state
+                // on a fullscreen window, so it must be temporarily stop being
+                // fulscreen.
+                // Apparently, doing this does result in resizing the window.
+                self.window
+                    .set_fullscreen(sdl2::video::FullscreenType::Off)
+                    .unwrap();
+                unsafe {
+                    let window_raw = self.window.raw();
+                    sdl2_sys::SDL_SetWindowResizable(window_raw, sdl2_sys::SDL_bool::SDL_FALSE);
+                    sdl2_sys::SDL_SetWindowResizable(window_raw, sdl2_sys::SDL_bool::SDL_TRUE);
+                }
+                self.window
+                    .set_fullscreen(sdl2::video::FullscreenType::True)
+                    .unwrap();
             }
 
-            self.window.set_size(width, height).unwrap();
-        }
+            self.device_orientation = new_orientation;
 
-        if Self::rotatable_fullscreen() {
-            set_sdl2_orientation(new_orientation);
-            // Hack: from reading SDL2's source code, it seems that SDL2 will
-            // only re-do the orientation when changing whether a window is
-            // "resizeable" (can be rotated). You can't set the resizeable state
-            // on a fullscreen window, so it must be temporarily stop being
-            // fulscreen.
-            // Apparently, doing this does result in resizing the window.
-            self.window
-                .set_fullscreen(sdl2::video::FullscreenType::Off)
-                .unwrap();
-            unsafe {
-                let window_raw = self.window.raw();
-                sdl2_sys::SDL_SetWindowResizable(window_raw, sdl2_sys::SDL_bool::SDL_FALSE);
-                sdl2_sys::SDL_SetWindowResizable(window_raw, sdl2_sys::SDL_bool::SDL_TRUE);
+            if self.splash_image.is_some() {
+                self.display_splash();
             }
-            self.window
-                .set_fullscreen(sdl2::video::FullscreenType::True)
-                .unwrap();
-        }
-
-        self.device_orientation = new_orientation;
-
-        if self.splash_image.is_some() {
-            self.display_splash();
         }
     }
 
@@ -1384,6 +1749,24 @@ impl Window {
         let x = (screen_width - scaled_width) / 2;
         let y = (screen_height - scaled_height) / 2;
         (x, y, scaled_width, scaled_height)
+    }
+
+    /// Region used for the final EAGL presentation. Zenonia's ultrawide guest
+    /// surface already matches the host aspect ratio, while input intentionally
+    /// continues to use the centered original 3:2 HUD rectangle.
+    pub fn presentation_viewport(&self) -> (u32, u32, u32, u32) {
+        #[cfg(target_os = "ios")]
+        {
+            if std::env::var_os("TOUCHHLE_ZENONIA_ULTRAWIDE").is_some() {
+                let (width, height) = self.window.drawable_size();
+                return (0, 0, width, height);
+            }
+        }
+        self.viewport()
+    }
+
+    pub fn host_drawable_size(&self) -> (u32, u32) {
+        self.window.drawable_size()
     }
 
     /// Special offset to add to y co-ordinates, only when drawing to screen.
@@ -1533,4 +1916,58 @@ pub fn get_preferred_country_codes(env: &mut Environment) -> Vec<String> {
             .filter_map(|loc| loc.country)
             .collect()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_close(actual: Coords, expected: Coords) {
+        assert!(
+            (actual.0 - expected.0).abs() <= 1.0 && (actual.1 - expected.1).abs() <= 1.0,
+            "actual {actual:?}, expected {expected:?}"
+        );
+    }
+
+    #[test]
+    fn landscape_left_calibration_grid_round_trips() {
+        // A representative modern iPhone drawable with a centred 3:2 guest
+        // surface and unused width on each side.
+        let viewport = (123, 0, 1170, 780);
+        let guest_size = (320, 480);
+        let rotation = Matrix::z_rotation(-FRAC_PI_2);
+
+        for guest_x in [0.0, 160.0, 320.0] {
+            for guest_y in [0.0, 240.0, 480.0] {
+                let guest = (guest_x, guest_y);
+                let window = map_guest_to_window(guest, viewport, rotation, guest_size);
+                assert_close(
+                    map_window_to_guest(window, viewport, rotation, guest_size),
+                    guest,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn landscape_left_screen_centre_maps_to_guest_centre() {
+        assert_eq!(
+            map_window_to_guest(
+                (708.0, 390.0),
+                (123, 0, 1170, 780),
+                Matrix::z_rotation(-FRAC_PI_2),
+                (320, 480),
+            ),
+            (160.0, 240.0)
+        );
+    }
+
+    #[test]
+    fn quick_touch_up_waits_for_another_batch_and_fifty_ms() {
+        let now = Instant::now();
+        let down = (7, now);
+        assert!(!touch_up_is_due(7, now + Duration::from_millis(100), down));
+        assert!(!touch_up_is_due(8, now + Duration::from_millis(49), down));
+        assert!(touch_up_is_due(8, now + Duration::from_millis(50), down));
+    }
 }
