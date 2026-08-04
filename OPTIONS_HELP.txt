@@ -44,6 +44,13 @@ Device options:
         Accepted values are "iphone" and "ipad" respectively.
 
 Game controller options:
+    --zenonia-keyboard-controls
+        Maps a desktop keyboard to Zenonia 3's fixed 480x320 touch controls.
+        Arrow keys move; S or Space attacks; Q/E, A/D and Z/X activate the
+        six skill buttons; 1-6 activate the bottom hotbar; R activates the
+        secondary/change button. This is enabled by Zenonia's default profile
+        and is not intended for other apps.
+
     --deadzone=...
         Configures the size of the \"dead zone\" for analog stick inputs.
 

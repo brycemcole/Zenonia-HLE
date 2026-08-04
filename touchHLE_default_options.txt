@@ -238,4 +238,4 @@ com.konami-europe.silenthillescape: --x-tilt-offset=-45
 # Keep composition enabled: the experimental direct-present path can
 # misclassify this menu as gameplay and leave the last menu frame onscreen
 # while Continue or Options runs behind it.
-com.gamevil.zenonia3: --landscape-right --gles1=gles1_on_gl2 --force-composition --print-fps
+com.gamevil.zenonia3: --landscape-left --gles1=gles1_on_gl2 --force-composition --print-fps --zenonia-keyboard-controls
