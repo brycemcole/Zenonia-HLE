@@ -1,0 +1,16 @@
+name: Native core compile and progress
+on:
+  push:
+    branches: [native-restoration]
+  pull_request:
+    paths: ['native-port/**', 'Cargo.toml', 'Cargo.lock', 'docs/progress/**', '.github/workflows/native-core.yml']
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo check -p zenonia3_native_core --lib --locked
+      - run: python3 docs/progress/generate.py
+      - run: git diff --exit-code -- docs/progress/progress.svg

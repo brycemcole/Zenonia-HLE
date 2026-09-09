@@ -1,3 +1,23 @@
+# Zenonia 3 native restoration
+
+Work-in-progress native reconstruction of Zenonia 3, alongside the existing HLE
+runtime. This branch publishes the Rust core, iOS shell, tests and research so
+contributors can work in parallel.
+
+![Native restoration progress](docs/progress/progress.svg)
+
+**[Roadmap and parallel work queue](docs/NATIVE-ROADMAP.md)** ·
+**[Build/test results](docs/NATIVE-VALIDATION.md)** ·
+**[Native source](native-port/src)**
+
+Whole-game decompilation coverage is **unmeasured**. The 100% figure above refers
+only to 270 MPL/PTC files passing lossless parser checks. Native gameplay parity
+is incomplete. Supply your own game assets; none are included here.
+
+The existing macOS HLE release and its documentation follow below.
+
+---
+
 # Zenonia HLE
 
 Zenonia HLE is a community fork of [touchHLE](https://touchhle.org/) focused on

@@ -2,6 +2,7 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 [workspace]
+members = ["native-port"]
 
 [workspace.package]
 version = "0.2.3"
@@ -9,6 +10,11 @@ edition = "2021"
 license = "MPL-2.0"
 authors = ["touchHLE project contributors"]
 homepage = "https://touchhle.org/"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
 
 [package]
 name = "touchHLE"
@@ -19,8 +25,7 @@ authors = { workspace = true }
 homepage = { workspace = true }
 
 [lib]
-# https://users.rust-lang.org/t/making-both-binary-and-cdylib-from-one-package/29105
-crate-type = ["cdylib", "staticlib", "rlib"]
+crate-type = ["staticlib", "rlib"]
 
 [[bin]]
 name = "touchHLE"
@@ -36,12 +41,14 @@ static = ["sdl2/bundled", "sdl2/static-link", "touchHLE_openal_soft_wrapper/stat
 cc = "1.0.83"
 cmake = "0.1.49"
 gl_generator = "0.14.0"
+sha2 = "0.10.9"
+zip = { version = "0.6.4", default-features = false, features = ["deflate-zlib"] }
 
 [dependencies]
 hound = "3.5.0"
 mach_object = "0.1.17"
 plist = "1.8.0"
-zip = { version = "0.6.4", default-features = false, features = ["deflate"] }
+zip.workspace = true
 rusttype = "0.9.3"
 # Needed so we can access underlying OwnedFace from rusttype
 # (bump version if rusttype is updated!)
@@ -61,6 +68,7 @@ quick-xml = "0.38.4"
 digest = "0.10.7"
 md-5 = "0.10.6"
 sha1 = "0.10.6"
+sha2.workspace = true
 encoding_rs = "0.8.35"
 # We currently use a fork of rust-sdl2 because we need a fix for Android builds
 # that's not upstream yet.

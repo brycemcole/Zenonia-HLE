@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 650" role="img" aria-labelledby="title desc">
+<title id="title">Zenonia 3 native restoration progress</title>
+<desc id="desc">Binary decompilation coverage is unmeasured. Each row records implementation and remaining acceptance work.</desc>
+<rect width="960" height="650" rx="20" fill="#111820"/>
+<g font-family="-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif" fill="#edf2f7">
+<text x="36" y="46" font-size="15" fill="#9fb1c4">ZENONIA 3 / NATIVE RESTORATION</text>
+<text x="36" y="98" font-size="32" fill="#edf2f7">Recovered foundations. Unfinished game.</text>
+<text x="36" y="137" font-size="17" fill="#edf2f7">Binary decompiled: N/A — function inventory and matching are not established.</text>
+<text x="36" y="175" font-size="20" fill="#74dbbd">MPL / PTC lossless parsing: 270 / 270 files · 100%</text>
+<text x="36" y="210" font-size="14" fill="#9fb1c4">Corpus parsing is not gameplay parity or percentage of original code recovered.</text>
+<text x="36" y="249" font-size="12" fill="#9fb1c4">SYSTEM</text>
+<text x="350" y="249" font-size="12" fill="#9fb1c4">CURRENT IMPLEMENTATION</text>
+<text x="653" y="249" font-size="12" fill="#9fb1c4">REMAINING GATE</text>
+<rect x="24" y="257" width="912" height="36" rx="6" fill="#1b2530"/>
+<text x="36" y="280" font-size="16" fill="#edf2f7">Formats and typed tables</text>
+<text x="350" y="280" font-size="14" fill="#74dbbd">Parsers + typed records</text>
+<text x="653" y="280" font-size="14" fill="#edc57d">Unknown field semantics</text>
+<text x="36" y="320" font-size="16" fill="#edf2f7">Maps and navigation</text>
+<text x="350" y="320" font-size="14" fill="#74dbbd">Rendering + collision + portals</text>
+<text x="653" y="320" font-size="14" fill="#edc57d">Broad route parity</text>
+<rect x="24" y="337" width="912" height="36" rx="6" fill="#1b2530"/>
+<text x="36" y="360" font-size="16" fill="#edf2f7">Animation and effects</text>
+<text x="350" y="360" font-size="14" fill="#74dbbd">PZA/PZF + layered sprites</text>
+<text x="653" y="360" font-size="14" fill="#edc57d">Timing, ordering, darkness</text>
+<text x="36" y="400" font-size="16" fill="#edf2f7">Scripts and story</text>
+<text x="350" y="400" font-size="14" fill="#74dbbd">Interpreter + branch state</text>
+<text x="653" y="400" font-size="14" fill="#edc57d">All story gates + consumers</text>
+<rect x="24" y="417" width="912" height="36" rx="6" fill="#1b2530"/>
+<text x="36" y="440" font-size="16" fill="#edf2f7">Combat and enemy AI</text>
+<text x="350" y="440" font-size="14" fill="#74dbbd">Combat + AI foundations</text>
+<text x="653" y="440" font-size="14" fill="#edc57d">Lifecycle + regression fixes</text>
+<text x="36" y="480" font-size="16" fill="#edf2f7">Inventory and progression</text>
+<text x="350" y="480" font-size="14" fill="#74dbbd">Items, quests, fairy models</text>
+<text x="653" y="480" font-size="14" fill="#edc57d">Full gameplay integration</text>
+<rect x="24" y="497" width="912" height="36" rx="6" fill="#1b2530"/>
+<text x="36" y="520" font-size="16" fill="#edf2f7">Native iOS shell</text>
+<text x="350" y="520" font-size="14" fill="#74dbbd">UIKit + Rust FFI + controls</text>
+<text x="653" y="520" font-size="14" fill="#edc57d">Complete HUD and menus</text>
+<text x="36" y="560" font-size="16" fill="#edf2f7">Audio and saves</text>
+<text x="350" y="560" font-size="14" fill="#74dbbd">Partial event/state plumbing</text>
+<text x="653" y="560" font-size="14" fill="#edc57d">Playback + complete restore</text>
+<rect x="24" y="577" width="912" height="36" rx="6" fill="#1b2530"/>
+<text x="36" y="600" font-size="16" fill="#edf2f7">Release acceptance</text>
+<text x="350" y="600" font-size="14" fill="#74dbbd">Build recipes + test suite</text>
+<text x="653" y="600" font-size="14" fill="#edc57d">Full playthrough + device proof</text>
+<text x="36" y="632" font-size="12" fill="#9fb1c4">Audited 2026-09-09 · Source + tests + original-behavior evidence required for completion</text>
+</g>
+</svg>

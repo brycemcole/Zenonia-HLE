@@ -47,3 +47,12 @@ codesign*
 dev-scripts/patch-zenonia3-gameplay.py
 dev-scripts/__pycache__/
 *.pyc
+
+/native-port/target/
+/native-port/diagnostics/re/*.thin
+/native-port/diagnostics/re/*.asm
+/native-port/diagnostics/re/*.nm
+/native-ios/*.xcodeproj/
+/ios-launcher
+/saves
+__pycache__/

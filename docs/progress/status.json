@@ -1,0 +1,67 @@
+{
+  "date": "2026-09-09",
+  "binary_coverage_percent": null,
+  "binary_coverage_reason": "No complete original function inventory or verified matching ledger exists.",
+  "corpus_label": "MPL / PTC lossless parsing: 270 / 270 files \u00b7 100%",
+  "systems": [
+    {
+      "name": "Formats and typed tables",
+      "implemented": "Parsers + typed records",
+      "remaining": "Unknown field semantics"
+    },
+    {
+      "name": "Maps and navigation",
+      "implemented": "Rendering + collision + portals",
+      "remaining": "Broad route parity"
+    },
+    {
+      "name": "Animation and effects",
+      "implemented": "PZA/PZF + layered sprites",
+      "remaining": "Timing, ordering, darkness"
+    },
+    {
+      "name": "Scripts and story",
+      "implemented": "Interpreter + branch state",
+      "remaining": "All story gates + consumers"
+    },
+    {
+      "name": "Combat and enemy AI",
+      "implemented": "Combat + AI foundations",
+      "remaining": "Lifecycle + regression fixes"
+    },
+    {
+      "name": "Inventory and progression",
+      "implemented": "Items, quests, fairy models",
+      "remaining": "Full gameplay integration"
+    },
+    {
+      "name": "Native iOS shell",
+      "implemented": "UIKit + Rust FFI + controls",
+      "remaining": "Complete HUD and menus"
+    },
+    {
+      "name": "Audio and saves",
+      "implemented": "Partial event/state plumbing",
+      "remaining": "Playback + complete restore"
+    },
+    {
+      "name": "Release acceptance",
+      "implemented": "Build recipes + test suite",
+      "remaining": "Full playthrough + device proof"
+    }
+  ],
+  "corpus": {
+    "mpl": {
+      "passed": 214,
+      "total": 214
+    },
+    "ptc": {
+      "passed": 56,
+      "total": 56
+    },
+    "evidence": [
+      "native-port/tests/mpl.rs",
+      "native-port/tests/ptc.rs"
+    ]
+  }
+}

@@ -1,0 +1,66 @@
+name: Zenonia3Native
+options:
+  deploymentTarget:
+    iOS: '15.0'
+targets:
+  Zenonia3Native:
+    type: application
+    platform: iOS
+    sources:
+    - path: NativeMain.m
+    - path: NativeSceneDelegate.m
+    - path: NativeViewController.m
+    settings:
+      base:
+        INFOPLIST_FILE: $(SRCROOT)/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.bryce.zenonia3native
+        TARGETED_DEVICE_FAMILY: '1'
+        ARCHS: arm64
+        Z3_NATIVE_TARGET: aarch64-apple-ios
+        Z3_NATIVE_TARGET[sdk=iphonesimulator*]: aarch64-apple-ios-sim
+        OTHER_LDFLAGS:
+        - -force_load
+        - $(SRCROOT)/../target/$(Z3_NATIVE_TARGET)/release/libzenonia3_native_core.a
+        - -lz
+    preBuildScripts:
+    - name: Embed native assets
+      script: |
+        set -eu
+        "${HOME}/.cargo/bin/cargo" build --manifest-path "${SRCROOT}/../Cargo.toml" --package zenonia3_native_core --lib --release --target "${Z3_NATIVE_TARGET}"
+        "${SRCROOT}/../dev-scripts/embed-zenonia3-native-assets.sh" --package "${SRCROOT}/../ios-launcher/Zenonia3.z3pkg" --output "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/native-assets"
+        "${SRCROOT}/../dev-scripts/embed-zenonia3-pc-animation.sh" --package "${SRCROOT}/../ios-launcher/Zenonia3.z3pkg" --output "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/native-assets"
+      basedOnDependencyAnalysis: false
+    - name: Embed script assets
+      script: |
+        set -eu
+        asset_dir="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/native-assets"
+        mkdir -p "${asset_dir}"
+        /usr/bin/unzip -p "${SRCROOT}/../ios-launcher/Zenonia3.z3pkg" "Payload/zenonia3.app/script/map/010_002.zt1" > "${asset_dir}/script_map_010_002.zt1"
+        /usr/bin/unzip -p "${SRCROOT}/../ios-launcher/Zenonia3.z3pkg" "Payload/zenonia3.app/script/output_dlg.dlg" > "${asset_dir}/script_output_dlg.dlg"
+        /usr/bin/unzip -p "${SRCROOT}/../ios-launcher/Zenonia3.z3pkg" "Payload/zenonia3.app/script/map/001_001.zt1" > "${asset_dir}/intro_script.zt1"
+        /usr/bin/unzip -Z1 "${SRCROOT}/../ios-launcher/Zenonia3.z3pkg" 'Payload/zenonia3.app/script/map/*.zt1' | while read -r entry; do
+            base=$(basename "${entry}")
+            /usr/bin/unzip -p "${SRCROOT}/../ios-launcher/Zenonia3.z3pkg" "${entry}" > "${asset_dir}/script_map_${base}"
+        done
+        for category in obj char; do
+            /usr/bin/unzip -Z1 "${SRCROOT}/../ios-launcher/Zenonia3.z3pkg" "Payload/zenonia3.app/${category}/*.pzx" | while read -r entry; do
+                base=$(basename "${entry}")
+                /usr/bin/unzip -p "${SRCROOT}/../ios-launcher/Zenonia3.z3pkg" "${entry}" > "${asset_dir}/${category}_${base}"
+            done
+        done
+        for ui_sheet in com/MainUI com/GameUI com/Keypad com/Number com/Popup com/Shadow; do
+            sheet_base=$(basename "${ui_sheet}")
+            /usr/bin/unzip -p "${SRCROOT}/../ios-launcher/Zenonia3.z3pkg" "Payload/zenonia3.app/${ui_sheet}.pzx" > "${asset_dir}/com_${sheet_base}.pzx"
+        done
+        for face_id in 000 001 002 003 004 005 006 007 008 009; do
+            /usr/bin/unzip -p "${SRCROOT}/../ios-launcher/Zenonia3.z3pkg" "Payload/zenonia3.app/face/${face_id}.pzx" > "${asset_dir}/face_${face_id}.pzx"
+        done
+        for asset in logo TeamLogo Title opening certi ZeroGrade; do
+            /usr/bin/unzip -p "${SRCROOT}/../ios-launcher/Zenonia3.z3pkg" "Payload/zenonia3.app/menu/${asset}.pzx" > "${asset_dir}/${asset}.pzx"
+        done
+      basedOnDependencyAnalysis: false
+    dependencies:
+    - sdk: UIKit.framework
+    - sdk: QuartzCore.framework
+    - sdk: CoreGraphics.framework
+    - sdk: Foundation.framework

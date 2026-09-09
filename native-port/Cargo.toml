@@ -1,0 +1,26 @@
+[package]
+name = "zenonia3_native_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+flate2 = { version = "1.1.5", default-features = false, features = ["zlib"] }
+sha2 = "0.10.9"
+zip.workspace = true
+
+[[bin]]
+name = "zenonia3-resource-index"
+path = "src/bin/resource_index.rs"
+
+[[bin]]
+name = "zenonia3-script-report"
+path = "src/bin/script_report.rs"
+
+[dev-dependencies]
+flate2 = { version = "1.1.5", default-features = false, features = ["zlib"] }
