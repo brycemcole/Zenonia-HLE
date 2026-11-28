@@ -10,6 +10,7 @@
 #include <numeric>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "dynarmic/frontend/A32/FPSCR.h"
@@ -31,6 +32,11 @@ namespace A32 = Dynarmic::A32;
 namespace IR = Dynarmic::IR;
 namespace Opt = Dynarmic::Optimization;
 using u128 = unsigned __int128;
+
+static const bool g_stall_profile =
+    std::getenv("TOUCHHLE_STALL_PROFILE") != nullptr;
+static std::uint64_t g_stall_translate_blocks = 0;
+static std::uint64_t g_stall_translate_ns = 0;
 
 namespace {
 
@@ -114,7 +120,28 @@ struct PortableInterpreter::Impl {
     enum class DirectTerminal {
       None,
       Link,
+      Dispatch,
+      If,
     };
+    struct SimpleTerminal {
+      DirectTerminal kind = DirectTerminal::None;
+      IR::LocationDescriptor target{0};
+    };
+    // CheckHalt is transparent here: the run loop already returns on a
+    // pending halt before applying any terminal.
+    static SimpleTerminal classify_simple(const IR::Terminal &term) {
+      if (const auto *link = boost::get<IR::Term::LinkBlock>(&term))
+        return {DirectTerminal::Link, link->next};
+      if (const auto *link = boost::get<IR::Term::LinkBlockFast>(&term))
+        return {DirectTerminal::Link, link->next};
+      if (boost::get<IR::Term::ReturnToDispatch>(&term) ||
+          boost::get<IR::Term::PopRSBHint>(&term) ||
+          boost::get<IR::Term::FastDispatchHint>(&term))
+        return {DirectTerminal::Dispatch, IR::LocationDescriptor{0}};
+      if (const auto *check = boost::get<IR::Term::CheckHalt>(&term))
+        return classify_simple(check->else_);
+      return {};
+    }
 
     std::unique_ptr<IR::Block> ir;
     std::vector<Result> values;
@@ -124,6 +151,8 @@ struct PortableInterpreter::Impl {
     std::vector<std::uint8_t> native_spans;
     std::size_t native_instruction_count = 0;
     NativeEntry native_entry = nullptr;
+    NativeEntry aot_fn = nullptr;
+    bool hook_pc = false;
     std::uint64_t execution_count = 0;
     IR::Cond condition;
     IR::LocationDescriptor condition_failed_location;
@@ -134,6 +163,11 @@ struct PortableInterpreter::Impl {
     DirectTerminal direct_terminal = DirectTerminal::None;
     IR::LocationDescriptor direct_target{0};
     CachedBlock *direct_target_block = nullptr;
+    IR::Cond if_cond = IR::Cond::AL;
+    SimpleTerminal if_then;
+    SimpleTerminal if_else;
+    CachedBlock *if_then_block = nullptr;
+    CachedBlock *if_else_block = nullptr;
 
     explicit CachedBlock(std::unique_ptr<IR::Block> block)
         : ir(std::move(block)),
@@ -149,14 +183,20 @@ struct PortableInterpreter::Impl {
           end_location(ir->EndLocation()),
           terminal(ir->GetTerminal()) {
       instructions.reserve(ir->size());
-      if (const auto *link =
-              boost::get<IR::Term::LinkBlock>(&terminal)) {
-        direct_terminal = DirectTerminal::Link;
-        direct_target = link->next;
-      } else if (const auto *link =
-                     boost::get<IR::Term::LinkBlockFast>(&terminal)) {
-        direct_terminal = DirectTerminal::Link;
-        direct_target = link->next;
+      const SimpleTerminal simple = classify_simple(terminal);
+      if (simple.kind != DirectTerminal::None) {
+        direct_terminal = simple.kind;
+        direct_target = simple.target;
+      } else if (const auto *branch = boost::get<IR::Term::If>(&terminal)) {
+        const SimpleTerminal then_term = classify_simple(branch->then_);
+        const SimpleTerminal else_term = classify_simple(branch->else_);
+        if (then_term.kind != DirectTerminal::None &&
+            else_term.kind != DirectTerminal::None) {
+          direct_terminal = DirectTerminal::If;
+          if_cond = branch->if_;
+          if_then = then_term;
+          if_else = else_term;
+        }
       }
     }
   };
@@ -186,6 +226,8 @@ struct PortableInterpreter::Impl {
   std::uint32_t cpsr = 0;
   std::uint32_t fpscr = 0;
   bool check_bit = false;
+  std::uint8_t *direct_memory = nullptr;
+  std::uint64_t direct_memory_null_segment_size = 0;
   std::size_t block_cap = 0;
   std::unordered_map<std::uint64_t, std::unique_ptr<CachedBlock>> cache;
   static constexpr std::size_t kBlockL1Size = 1U << 14;
@@ -211,6 +253,8 @@ struct PortableInterpreter::Impl {
   bool native_arithmetic_memory_load_enabled = true;
   std::size_t cache_bucket_count = 0;
   bool aot_profile_enabled = false;
+  const bool legacy_nzcv_operands =
+      std::getenv("TOUCHHLE_LEGACY_NZCV_OPERANDS") != nullptr;
   std::uint64_t profiled_blocks = 0;
   std::uint64_t next_profile_report = 1U << 26;
   std::unordered_map<std::uint64_t, std::uint64_t> block_counts;
@@ -293,6 +337,9 @@ struct PortableInterpreter::Impl {
 
   explicit Impl(PortableInterpreterHost &host_)
       : host(host_), pending_halt(host_.pending_halt_reason_ref()) {
+    direct_memory = host.portable_direct_memory();
+    direct_memory_null_segment_size =
+        host.portable_direct_memory_null_segment_size();
     // The direct-mapped L1 contains only pointers to immutable translated
     // blocks already owned by `cache`.  Room loads revisit those blocks in
     // tight bursts; avoiding the unordered-map lookup keeps that dispatch
@@ -384,6 +431,48 @@ struct PortableInterpreter::Impl {
             "TOUCHHLE_Z3_DISABLE_BYTE_THRESHOLD_HLE") != nullptr) {
       zenonia_byte_threshold_fast_path =
           ZenoniaFontFastPathState::Disabled;
+    }
+    aot_init();
+  }
+
+  __attribute__((always_inline)) inline bool direct_memory_range_is_valid(std::uint32_t address,
+                                                                          std::size_t size) const {
+    constexpr std::uint64_t kAddressSpaceSize = std::uint64_t{1} << 32;
+    const std::uint64_t start = address;
+    return direct_memory != nullptr && start >= direct_memory_null_segment_size &&
+           start <= kAddressSpaceSize - size;
+  }
+
+  template <typename T>
+  __attribute__((always_inline)) inline bool direct_memory_read(std::uint32_t address, T &value) const {
+    if (!direct_memory_range_is_valid(address, sizeof(T))) return false;
+    std::memcpy(&value, direct_memory + address, sizeof(T));
+    return true;
+  }
+
+  template <typename T>
+  __attribute__((always_inline)) inline T guest_read(std::uint32_t address) {
+    if constexpr (sizeof(T) == 1) {
+      return host.MemoryRead8(address);
+    } else if constexpr (sizeof(T) == 2) {
+      return host.MemoryRead16(address);
+    } else if constexpr (sizeof(T) == 4) {
+      return host.MemoryRead32(address);
+    } else {
+      static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4);
+    }
+  }
+
+  template <typename T>
+  __attribute__((always_inline)) inline void guest_write(std::uint32_t address, T value) {
+    if constexpr (sizeof(T) == 1) {
+      host.MemoryWrite8(address, value);
+    } else if constexpr (sizeof(T) == 2) {
+      host.MemoryWrite16(address, value);
+    } else if constexpr (sizeof(T) == 4) {
+      host.MemoryWrite32(address, value);
+    } else {
+      static_assert(sizeof(T) == 1 || sizeof(T) == 2 || sizeof(T) == 4);
     }
   }
 
@@ -1118,9 +1207,11 @@ struct PortableInterpreter::Impl {
     std::uint32_t destination = regs[0];
     std::uint32_t column = regs[2];
     std::uint32_t source_base = regs[5];
-    const std::uint32_t palette = host.MemoryRead32(regs[13]);
-    const std::uint32_t right_clip = host.MemoryRead32(regs[13] + 0x14);
-    const std::uint32_t left_clip = host.MemoryRead32(regs[13] + 0x34);
+    const std::uint32_t palette = guest_read<std::uint32_t>(regs[13]);
+    const std::uint32_t right_clip =
+        guest_read<std::uint32_t>(regs[13] + 0x14);
+    const std::uint32_t left_clip =
+        guest_read<std::uint32_t>(regs[13] + 0x34);
     std::uint32_t remaining =
         std::uint32_t(static_cast<std::uint16_t>(regs[1])) + 1U;
     std::uint64_t blended_pixels = 0;
@@ -1133,12 +1224,12 @@ struct PortableInterpreter::Impl {
               static_cast<std::int32_t>(right_clip);
       if (drawable) {
         const std::uint8_t palette_index =
-            host.MemoryRead8(source_base + 2);
+            guest_read<std::uint8_t>(source_base + 2);
         const std::uint16_t source =
-            host.MemoryRead16(palette +
-                              std::uint32_t(palette_index) * 2U);
-        const std::uint16_t current = host.MemoryRead16(destination);
-        host.MemoryWrite16(destination, min_rgb565(source, current));
+            guest_read<std::uint16_t>(palette +
+                                      std::uint32_t(palette_index) * 2U);
+        const std::uint16_t current = guest_read<std::uint16_t>(destination);
+        guest_write<std::uint16_t>(destination, min_rgb565(source, current));
         ++blended_pixels;
         host.AddTicks(28);
       } else {
@@ -1242,10 +1333,12 @@ struct PortableInterpreter::Impl {
     std::uint32_t destination = regs[4];
     std::uint32_t column = regs[2];
     std::uint32_t source_base = regs[5];
-    const std::uint32_t palette = host.MemoryRead32(regs[13] + 0x04);
-    const std::uint32_t right_clip = host.MemoryRead32(regs[13] + 0x24);
-    const std::uint32_t left_clip = host.MemoryRead32(regs[13] + 0x44);
-    const std::uint32_t factor = host.MemoryRead32(regs[13] + 0x54);
+    const std::uint32_t palette = guest_read<std::uint32_t>(regs[13] + 0x04);
+    const std::uint32_t right_clip =
+        guest_read<std::uint32_t>(regs[13] + 0x24);
+    const std::uint32_t left_clip =
+        guest_read<std::uint32_t>(regs[13] + 0x44);
+    const std::uint32_t factor = guest_read<std::uint32_t>(regs[13] + 0x54);
     std::uint32_t remaining =
         std::uint32_t(static_cast<std::uint16_t>(regs[1])) + 1U;
     std::uint64_t blended_pixels = 0;
@@ -1258,12 +1351,12 @@ struct PortableInterpreter::Impl {
               static_cast<std::int32_t>(right_clip);
       if (drawable) {
         const std::uint8_t palette_index =
-            host.MemoryRead8(source_base + 2);
+            guest_read<std::uint8_t>(source_base + 2);
         const std::uint16_t source =
-            host.MemoryRead16(palette +
-                              std::uint32_t(palette_index) * 2U);
-        const std::uint16_t current = host.MemoryRead16(destination);
-        host.MemoryWrite16(
+            guest_read<std::uint16_t>(palette +
+                                      std::uint32_t(palette_index) * 2U);
+        const std::uint16_t current = guest_read<std::uint16_t>(destination);
+        guest_write<std::uint16_t>(
             destination, scaled_add_rgb565(source, current, factor));
         ++blended_pixels;
         host.AddTicks(48);
@@ -1344,13 +1437,16 @@ struct PortableInterpreter::Impl {
     std::uint64_t blended_pixels = 0;
 
     while (remaining != 0 && !pending_halt) {
-      const std::uint8_t palette_index = host.MemoryRead8(source_cursor + 1U);
-      current = host.MemoryRead16(destination - 2U);
-      source = host.MemoryRead16(palette + std::uint32_t(palette_index) * 2U);
+      const std::uint8_t palette_index =
+          guest_read<std::uint8_t>(source_cursor + 1U);
+      current = guest_read<std::uint16_t>(destination - 2U);
+      source = guest_read<std::uint16_t>(
+          palette + std::uint32_t(palette_index) * 2U);
       result = scaled_add_rgb565(static_cast<std::uint16_t>(source),
                                  static_cast<std::uint16_t>(current), factor);
       product = (source & 0x1fU) * factor;
-      host.MemoryWrite16(destination - 2U, static_cast<std::uint16_t>(result));
+      guest_write<std::uint16_t>(destination - 2U,
+                                 static_cast<std::uint16_t>(result));
       ++blended_pixels;
       host.AddTicks(48);
 
@@ -1434,14 +1530,14 @@ struct PortableInterpreter::Impl {
     const std::uint32_t mode = regs[11];
     if (mode >= 16U) return false;
 
-    const std::uint32_t palette = host.MemoryRead32(regs[13]);
+    const std::uint32_t palette = guest_read<std::uint32_t>(regs[13]);
     const std::uint32_t mask_base = kMaskTable + mode * 16U;
     const std::uint32_t shift_base = kShiftTable + mode * 8U;
     std::array<std::uint16_t, 8> masks{};
     std::array<std::uint8_t, 8> shifts{};
     for (std::uint32_t i = 0; i < 8; ++i) {
-      masks[i] = host.MemoryRead16(mask_base + i * 2U);
-      shifts[i] = host.MemoryRead8(shift_base + i);
+      masks[i] = guest_read<std::uint16_t>(mask_base + i * 2U);
+      shifts[i] = guest_read<std::uint8_t>(shift_base + i);
     }
 
     std::uint32_t destination_cursor = regs[6];
@@ -1456,12 +1552,12 @@ struct PortableInterpreter::Impl {
 
     while (remaining != 0 && !pending_halt) {
       const std::uint8_t palette_index =
-          host.MemoryRead8(source_cursor + 1U);
+          guest_read<std::uint8_t>(source_cursor + 1U);
       const std::uint16_t source =
-          host.MemoryRead16(palette +
-                            std::uint32_t(palette_index) * 2U);
+          guest_read<std::uint16_t>(palette +
+                                    std::uint32_t(palette_index) * 2U);
       const std::uint16_t destination =
-          host.MemoryRead16(destination_cursor - 2U);
+          guest_read<std::uint16_t>(destination_cursor - 2U);
 
       std::uint32_t sum = 0;
       for (std::uint32_t i = 0; i < 4; ++i) {
@@ -1476,8 +1572,8 @@ struct PortableInterpreter::Impl {
         sum += arm_asr_register(masked, shifts[i]);
         last_masked = masked;
       }
-      host.MemoryWrite16(destination_cursor - 2U,
-                         static_cast<std::uint16_t>(sum));
+      guest_write<std::uint16_t>(destination_cursor - 2U,
+                                 static_cast<std::uint16_t>(sum));
 
       last_source = source;
       last_destination = destination;
@@ -1562,15 +1658,15 @@ struct PortableInterpreter::Impl {
 
     while (remaining != 0 && !pending_halt) {
       const std::uint8_t palette_index =
-          host.MemoryRead8(source_cursor + 1U);
+          guest_read<std::uint8_t>(source_cursor + 1U);
       const std::uint16_t source =
-          host.MemoryRead16(palette +
-                            std::uint32_t(palette_index) * 2U);
+          guest_read<std::uint16_t>(palette +
+                                    std::uint32_t(palette_index) * 2U);
       last_value =
           ((std::uint32_t(source) & kHalfAddMask) >> 1U) +
           constant_half;
-      host.MemoryWrite16(destination_cursor - 2U,
-                         static_cast<std::uint16_t>(last_value));
+      guest_write<std::uint16_t>(destination_cursor - 2U,
+                                 static_cast<std::uint16_t>(last_value));
 
       source_cursor += 1U;
       destination_cursor += 2U;
@@ -1637,11 +1733,14 @@ struct PortableInterpreter::Impl {
     std::uint32_t source_cursor = regs[1];
     std::uint32_t destination_cursor = regs[2];
     std::uint32_t column = regs[14];
-    const std::uint32_t left_clip = regs[11];
-    const std::uint32_t right_clip = host.MemoryRead32(regs[13] + 0x30U);
-    const std::uint32_t palette = host.MemoryRead32(regs[13] + 0x08U);
+    // Guest 0xbfcfa draws when [sp+0x30] <= column < r11.
+    const std::uint32_t left_clip =
+        guest_read<std::uint32_t>(regs[13] + 0x30U);
+    const std::uint32_t right_clip = regs[11];
+    const std::uint32_t palette =
+        guest_read<std::uint32_t>(regs[13] + 0x08U);
     const std::uint32_t constant_masked =
-        host.MemoryRead32(regs[13] + 0x04U) & kHalfAddMask;
+        guest_read<std::uint32_t>(regs[13] + 0x04U) & kHalfAddMask;
     const std::uint32_t constant_half = constant_masked >> 1U;
     std::uint32_t remaining =
         std::uint32_t(static_cast<std::uint16_t>(regs[9])) + 1U;
@@ -1657,15 +1756,15 @@ struct PortableInterpreter::Impl {
               static_cast<std::int32_t>(right_clip);
       if (last_drawable) {
         const std::uint8_t palette_index =
-            host.MemoryRead8(source_cursor + 2U);
+            guest_read<std::uint8_t>(source_cursor + 2U);
         const std::uint16_t source =
-            host.MemoryRead16(palette +
-                              std::uint32_t(palette_index) * 2U);
+            guest_read<std::uint16_t>(palette +
+                                      std::uint32_t(palette_index) * 2U);
         last_value =
             ((std::uint32_t(source) & kHalfAddMask) >> 1U) +
             constant_half;
-        host.MemoryWrite16(destination_cursor,
-                           static_cast<std::uint16_t>(last_value));
+        guest_write<std::uint16_t>(destination_cursor,
+                                   static_cast<std::uint16_t>(last_value));
         ++blended_pixels;
         host.AddTicks(28);
       } else {
@@ -1682,7 +1781,7 @@ struct PortableInterpreter::Impl {
     regs[1] = source_cursor;
     regs[2] = destination_cursor;
     regs[3] = last_drawable ? constant_masked : 0U;
-    regs[6] = last_drawable ? palette : right_clip;
+    regs[6] = last_drawable ? palette : left_clip;
     regs[9] = remaining == 0
                   ? 0xffffU
                   : static_cast<std::uint16_t>(remaining - 1U);
@@ -1718,6 +1817,275 @@ struct PortableInterpreter::Impl {
            (count == 0 ? 0x40000000U : 0U);
   }
 
+  bool run_zenonia_set_fps_hook() {
+    constexpr std::uint32_t kSetFpsPc = 0x00039e10U;
+    if (regs[15] != kSetFpsPc || (cpsr & (1U << 5)) == 0) return false;
+    const std::uint32_t app = regs[0];
+    // Set 60 FPS: 1000 / 60 = 16ms frame interval at [app + 0xb4]
+    guest_write<std::uint32_t>(app + 0xb4, 16);
+    const std::uint32_t return_pc = regs[14];
+    regs[15] = return_pc & ~1U;
+    if ((return_pc & 1U) == 0) {
+      cpsr &= ~(1U << 5);
+    } else {
+      cpsr |= (1U << 5);
+    }
+    return true;
+  }
+
+  bool run_zenonia_get_pzx_resource_hook() {
+    constexpr std::uint32_t kGetPzxResourcePc = 0x0003d274U;
+    if (regs[15] != kGetPzxResourcePc || (cpsr & (1U << 5)) == 0) return false;
+    const std::uint32_t obj = regs[0];
+    if (obj == 0) return false;
+    regs[0] = guest_read<std::uint32_t>(obj + 8);
+    const std::uint32_t return_pc = regs[14];
+    regs[15] = return_pc & ~1U;
+    if ((return_pc & 1U) == 0) {
+      cpsr &= ~(1U << 5);
+    } else {
+      cpsr |= (1U << 5);
+    }
+    return true;
+  }
+
+  bool run_zenonia_get_pzx_mgr_singleton_hook() {
+    constexpr std::uint32_t kGetSingletonPc = 0x000ba7dcU;
+    if (regs[15] != kGetSingletonPc || (cpsr & (1U << 5)) == 0) return false;
+    const std::uint32_t offset = guest_read<std::uint32_t>(0x000ba7e8U);
+    const std::uint32_t ptr_addr = 0x000ba7e0U + offset;
+    const std::uint32_t singleton = guest_read<std::uint32_t>(ptr_addr);
+    if (singleton == 0) return false;
+    regs[0] = singleton + 8;
+    const std::uint32_t return_pc = regs[14];
+    regs[15] = return_pc & ~1U;
+    if ((return_pc & 1U) == 0) {
+      cpsr &= ~(1U << 5);
+    } else {
+      cpsr |= (1U << 5);
+    }
+    return true;
+  }
+
+  bool run_zenonia_get_screen_pos_hook() {
+    constexpr std::uint32_t kGetScreenPosPc = 0x0006e7c4U;
+    if (regs[15] != kGetScreenPosPc || (cpsr & (1U << 5)) == 0) return false;
+    const std::uint32_t out_point = regs[0];
+    const std::uint32_t map_ptr = regs[1];
+    const std::uint32_t world_pt = regs[2];
+    if (out_point == 0 || map_ptr == 0) return false;
+
+    const std::int16_t map_x = static_cast<std::int16_t>(guest_read<std::uint16_t>(map_ptr + 0xf2));
+    const std::int16_t map_y = static_cast<std::int16_t>(guest_read<std::uint16_t>(map_ptr + 0xf4));
+    const std::int16_t world_x = static_cast<std::int16_t>(world_pt & 0xffffU);
+    const std::int16_t world_y = static_cast<std::int16_t>(world_pt >> 16U);
+
+    guest_write<std::uint16_t>(out_point, static_cast<std::uint16_t>(world_x - map_x));
+    guest_write<std::uint16_t>(out_point + 2, static_cast<std::uint16_t>(world_y - map_y));
+
+    const std::uint32_t return_pc = regs[14];
+    regs[15] = return_pc & ~1U;
+    if ((return_pc & 1U) == 0) {
+      cpsr &= ~(1U << 5);
+    } else {
+      cpsr |= (1U << 5);
+    }
+    return true;
+  }
+
+  bool run_zenonia_pzx_bitstream_loop() {
+    constexpr std::uint32_t kLoopPc = 0x000d21d2U;
+    if (regs[15] != kLoopPc || (cpsr & (1U << 5)) == 0) return false;
+
+    std::uint32_t bit_buf = regs[1];
+    std::uint32_t bit_count = regs[2];
+    std::uint32_t src_ptr = regs[5];
+    std::uint32_t bytes_left = regs[4];
+
+    // Entered only through `bls 0xd21d2`, so the body runs at least once and
+    // the loop condition is exactly `bit_count <= 0x13` (r4 is a counter the
+    // guest decrements but does not test here).
+    std::uint32_t shifted = regs[12];
+    do {
+      const std::uint8_t byte = guest_read<std::uint8_t>(src_ptr++);
+      if (!(!pending_halt)) return false;
+      shifted = std::uint32_t(byte) << (bit_count & 0xffU);
+      bit_buf |= shifted;
+      bit_count += 8;
+      bytes_left--;
+      host.AddTicks(8);
+    } while (bit_count <= 0x13U);
+
+    regs[1] = bit_buf;
+    regs[2] = bit_count;
+    regs[4] = bytes_left;
+    regs[5] = src_ptr;
+    regs[12] = shifted;
+    // Flags from the final `cmp r2, #0x13` with r2 > 0x13 (C set).
+    cpsr = (cpsr & 0x0fffffffU) | nz_flags(bit_count - 0x13U, 32) | 0x20000000U;
+    regs[15] = 0x000d21e6U;
+    return true;
+  }
+
+  bool run_zenonia_pzx_copy_loop() {
+    constexpr std::uint32_t kLoopPc = 0x000d23beU;
+    if (regs[15] != kLoopPc || (cpsr & (1U << 5)) == 0) return false;
+
+    const std::uint32_t sp = regs[13];
+    const std::uint32_t src_base = regs[0];
+    const std::uint32_t dst_base = guest_read<std::uint32_t>(sp);
+    const std::uint32_t count = guest_read<std::uint32_t>(sp + 8);
+    std::uint32_t idx = regs[14];
+
+    // The guest loop is a forward byte copy used for LZ back-references, so
+    // source and destination may overlap and must be copied byte by byte in
+    // order (memcpy/memmove would not replicate the repeating pattern).
+    if (idx >= count) return false;
+    const std::size_t remaining = count - idx;
+    std::uint8_t last = 0;
+    if (direct_memory_range_is_valid(src_base + 2 + idx, remaining) &&
+        direct_memory_range_is_valid(dst_base + 2 + idx, remaining)) {
+      const std::uint8_t *src = direct_memory + src_base + 2 + idx;
+      std::uint8_t *dst = direct_memory + dst_base + 2 + idx;
+      for (std::size_t i = 0; i < remaining; ++i) {
+        last = src[i];
+        dst[i] = last;
+      }
+    } else {
+      for (std::size_t i = 0; i < remaining; ++i) {
+        last = guest_read<std::uint8_t>(src_base + 2 + idx + std::uint32_t(i));
+        guest_write<std::uint8_t>(dst_base + 2 + idx + std::uint32_t(i), last);
+      }
+    }
+    // Match the loop's exit state: r12 = last byte, r6 = destination base,
+    // r9 = address of the last store minus 2, r3 = count, lr = count, and the
+    // NZCV result of the final equal `cmp lr, r3` (Z and C set).
+    regs[12] = last;
+    regs[6] = dst_base;
+    regs[9] = dst_base + count - 1;
+    regs[3] = count;
+    regs[14] = count;
+    cpsr = (cpsr & 0x0fffffffU) | 0x60000000U;
+    host.AddTicks(remaining * 2);
+
+    regs[15] = 0x000d23daU;
+    return true;
+  }
+
+  bool run_zenonia_font_subtractive_blend_loop() {
+    constexpr std::uint32_t kLoopPc = 0x000c0196U;
+    constexpr std::uint32_t kLoopRejoinPc = 0x000c0146U;
+    if (regs[15] != kLoopPc || (cpsr & (1U << 5)) == 0) return false;
+
+    std::uint32_t command_ptr = regs[0];
+    std::uint32_t dest_ptr = regs[1];
+    const std::uint32_t palette_ptr = regs[11];
+    std::uint32_t count = regs[2] & 0xffffU;
+
+    while (count != 0xffffU && !pending_halt) {
+      const std::uint8_t palette_index = guest_read<std::uint8_t>(command_ptr + 2);
+      const std::uint16_t dst_pixel = guest_read<std::uint16_t>(dest_ptr);
+      const std::uint16_t src_pixel = guest_read<std::uint16_t>(palette_ptr + std::uint32_t(palette_index) * 2);
+
+      const std::uint32_t dst_r = dst_pixel & 0xf800U;
+      const std::uint32_t src_r = src_pixel & 0xf800U;
+      const std::uint32_t out_r = dst_r > src_r ? (dst_r - src_r) : 0U;
+
+      const std::uint32_t dst_g = dst_pixel & 0x07e0U;
+      const std::uint32_t src_g = src_pixel & 0x07e0U;
+      const std::uint32_t out_g = dst_g > src_g ? (dst_g - src_g) : 0U;
+
+      const std::uint32_t dst_b = dst_pixel & 0x001fU;
+      const std::uint32_t src_b = src_pixel & 0x001fU;
+      const std::uint32_t out_b = dst_b > src_b ? (dst_b - src_b) : 0U;
+
+      const std::uint16_t out_pixel = static_cast<std::uint16_t>(out_r | out_g | out_b);
+      guest_write<std::uint16_t>(dest_ptr, out_pixel);
+
+      dest_ptr += 2;
+      command_ptr += 1;
+      count = (count - 1) & 0xffffU;
+      host.AddTicks(12);
+    }
+
+    regs[0] = command_ptr;
+    regs[1] = dest_ptr;
+    regs[2] = count;
+    regs[15] = kLoopRejoinPc;
+    return true;
+  }
+
+  static constexpr bool is_zenonia_hook_pc(std::uint32_t pc) {
+    switch (pc) {
+      case 0x000d21d2U: case 0x000d23beU: case 0x000c0196U: case 0x000c28a4U:
+      case 0x000c2a34U: case 0x000c3370U: case 0x000c33aaU: case 0x000bb66cU:
+      case 0x000c2ac4U: case 0x000bde08U: case 0x000bd6d8U: case 0x000bd46aU:
+      case 0x000bd8dcU: case 0x000bfc20U: case 0x000bfcfaU:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  const bool zenonia_hooks_disabled =
+      std::getenv("TOUCHHLE_Z3_DISABLE_ALL_HOOKS") != nullptr;
+  // Test-only: comma-separated hook PCs to skip, e.g. "0xd21d2,0xd23be".
+  const std::vector<std::uint32_t> zenonia_disabled_hook_pcs = [] {
+    std::vector<std::uint32_t> pcs;
+    if (const char *list = std::getenv("TOUCHHLE_Z3_DISABLE_HOOK_PCS")) {
+      for (const char *p = list; *p;) {
+        char *end = nullptr;
+        pcs.push_back(static_cast<std::uint32_t>(std::strtoul(p, &end, 0)));
+        if (end == p) break;
+        p = *end == ',' ? end + 1 : end;
+      }
+    }
+    return pcs;
+  }();
+
+  __attribute__((always_inline)) inline bool dispatch_zenonia_hook(std::uint32_t pc, bool single_step) {
+    if (single_step || zenonia_hooks_disabled) return false;
+    if (__builtin_expect(!zenonia_disabled_hook_pcs.empty(), 0) &&
+        std::find(zenonia_disabled_hook_pcs.begin(),
+                  zenonia_disabled_hook_pcs.end(),
+                  pc) != zenonia_disabled_hook_pcs.end())
+      return false;
+    switch (pc) {
+      case 0x000d21d2U:
+        return run_zenonia_pzx_bitstream_loop();
+      case 0x000d23beU:
+        return run_zenonia_pzx_copy_loop();
+      case 0x000c0196U:
+        return run_zenonia_font_subtractive_blend_loop();
+      case 0x000c28a4U:
+        return run_zenonia_font_command_stream();
+      case 0x000c2a34U:
+        return run_zenonia_font_rle_scan_loop();
+      case 0x000c3370U:
+        return run_zenonia_rgb565_eighth_blend_loop();
+      case 0x000c33aaU:
+        return run_zenonia_rgb565_eleven_sixteenths_blend_loop();
+      case 0x000bb66cU:
+        return run_zenonia_byte_threshold_loop();
+      case 0x000c2ac4U:
+        return run_zenonia_font_loop();
+      case 0x000bde08U:
+        return run_zenonia_font_min_blend_loop();
+      case 0x000bd6d8U:
+        return run_zenonia_font_scaled_add_loop();
+      case 0x000bd46aU:
+        return run_zenonia_font_alpha_add_loop();
+      case 0x000bd8dcU:
+        return run_zenonia_font_matrix_blend_loop();
+      case 0x000bfc20U:
+        return run_zenonia_font_average_blend_loop();
+      case 0x000bfcfaU:
+        return run_zenonia_font_clipped_average_blend_loop();
+      default:
+        return false;
+    }
+  }
+
   bool run_zenonia_font_command_stream() {
     constexpr std::uint32_t kCommandPc = 0x000c28a4U;
     constexpr std::uint32_t kCopyResumePc = 0x000c2900U;
@@ -1745,7 +2113,7 @@ struct PortableInterpreter::Impl {
     std::uint32_t destination = regs[0];
     std::uint32_t stream = regs[1];
     const std::uint32_t palette = regs[2];
-    const std::uint16_t command = host.MemoryRead16(stream);
+    const std::uint16_t command = guest_read<std::uint16_t>(stream);
     stream += 2;
     host.AddTicks(10);
 
@@ -1777,10 +2145,10 @@ struct PortableInterpreter::Impl {
     std::uint16_t count = command & 0x7fffU;
     std::uint64_t copied_pixels = 0;
     while (count != 0 && !pending_halt) {
-      const std::uint8_t palette_index = host.MemoryRead8(stream++);
+      const std::uint8_t palette_index = guest_read<std::uint8_t>(stream++);
       const std::uint16_t pixel =
-          host.MemoryRead16(palette + std::uint32_t(palette_index) * 2);
-      host.MemoryWrite16(destination, pixel);
+          guest_read<std::uint16_t>(palette + std::uint32_t(palette_index) * 2);
+      guest_write<std::uint16_t>(destination, pixel);
       destination += 2;
       count = static_cast<std::uint16_t>(count - 1);
       ++copied_pixels;
@@ -1795,7 +2163,7 @@ struct PortableInterpreter::Impl {
     } else {
       // Re-enter the original TBB copy loop with an architecturally valid
       // remaining-count local if this guest timeslice ended mid-command.
-      host.MemoryWrite16(regs[13] + 2, count);
+      guest_write<std::uint16_t>(regs[13] + 2, count);
       regs[15] = kCopyResumePc;
     }
 
@@ -1854,11 +2222,8 @@ struct PortableInterpreter::Impl {
     std::uint64_t scanned_tokens = 0;
 
     while (!pending_halt) {
-      const std::uint16_t token =
-          std::uint16_t(host.MemoryRead8(stream)) |
-          std::uint16_t(std::uint16_t(host.MemoryRead8(stream + 1U))
-                        << 8U);
-      host.MemoryWrite16(token_address, token);
+      const std::uint16_t token = guest_read<std::uint16_t>(stream);
+      guest_write<std::uint16_t>(token_address, token);
       regs[12] = token;
       regs[14] = 0xffffU;
       ++scanned_tokens;
@@ -1902,7 +2267,7 @@ struct PortableInterpreter::Impl {
           regs[14] = 0x7fffU;
           const std::uint16_t run = token & 0x7fffU;
           regs[12] = run;
-          host.MemoryWrite16(token_address, run);
+          guest_write<std::uint16_t>(token_address, run);
           if (static_cast<std::int32_t>(row) >=
               static_cast<std::int32_t>(negative_row_limit)) {
             regs[15] = kNegativeExitPc;
@@ -1980,7 +2345,7 @@ struct PortableInterpreter::Impl {
     while (!pending_halt) {
       if (at_pixel) {
         const std::uint32_t address = cursor - 2U;
-        const std::uint16_t pixel = host.MemoryRead16(address);
+        const std::uint16_t pixel = guest_read<std::uint16_t>(address);
         regs[14] = 0xf7deU;
         component = pixel & 0xc718U;
         const std::uint32_t halved =
@@ -1989,7 +2354,7 @@ struct PortableInterpreter::Impl {
         const std::uint32_t result =
             halved + (component >> 3U);
         regs[12] = result;
-        host.MemoryWrite16(address, static_cast<std::uint16_t>(result));
+        guest_write<std::uint16_t>(address, static_cast<std::uint16_t>(result));
         counter -= 1U;
         cursor += 2U;
         set_nzcv_after_compare(counter, 0xffffffffU);
@@ -2090,14 +2455,14 @@ struct PortableInterpreter::Impl {
     while (!pending_halt) {
       if (at_pixel) {
         const std::uint32_t address = cursor - 2U;
-        const std::uint16_t pixel = host.MemoryRead16(address);
+        const std::uint16_t pixel = guest_read<std::uint16_t>(address);
         pixel_word = pixel;
         base_result =
             ((pixel & 0xf7deU) >> 1U) +
             ((pixel & 0xc718U) >> 3U);
         result =
             base_result + ((pixel & 0x8610U) >> 4U);
-        host.MemoryWrite16(address, static_cast<std::uint16_t>(result));
+        guest_write<std::uint16_t>(address, static_cast<std::uint16_t>(result));
         counter -= 1U;
         cursor += 2U;
         set_nzcv_after_compare(counter, 0xffffffffU);
@@ -2203,7 +2568,7 @@ struct PortableInterpreter::Impl {
 
     while (!pending_halt) {
       if (at_pixel) {
-        source_byte = host.MemoryRead8(column + source_base);
+        source_byte = guest_read<std::uint8_t>(column + source_base);
         const std::int32_t signed_source =
             static_cast<std::int8_t>(source_byte);
         difference =
@@ -2212,15 +2577,15 @@ struct PortableInterpreter::Impl {
                 static_cast<std::int32_t>(threshold));
         scratch = static_cast<std::uint32_t>(
             static_cast<std::int8_t>(
-                host.MemoryRead8(column + destination_base)));
+                guest_read<std::uint8_t>(column + destination_base)));
         set_nzcv_after_compare(difference, scratch);
         const bool replace =
             static_cast<std::int32_t>(difference) >
             static_cast<std::int32_t>(scratch);
         if (replace) {
           scratch = source_byte - threshold;
-          host.MemoryWrite8(column + destination_base,
-                            static_cast<std::uint8_t>(scratch));
+          guest_write<std::uint8_t>(column + destination_base,
+                                     static_cast<std::uint8_t>(scratch));
         }
         column += 1U;
         set_nzcv_after_compare(width, column);
@@ -2236,10 +2601,10 @@ struct PortableInterpreter::Impl {
       }
 
       if (!at_pixel) {
-        scratch = host.MemoryRead32(descriptor + 4U);
+        scratch = guest_read<std::uint32_t>(descriptor + 4U);
         row += 1U;
         destination_base += scratch;
-        scratch = host.MemoryRead32(descriptor + 0x14U);
+        scratch = guest_read<std::uint32_t>(descriptor + 0x14U);
         source_base += scratch;
         set_nzcv_after_compare(row_limit, row);
         host.AddTicks(7);
@@ -2313,7 +2678,7 @@ struct PortableInterpreter::Impl {
     std::uint32_t column = regs[9];
     std::uint32_t scratch = regs[12];
     const std::uint32_t count_address = regs[13] + 2;
-    std::uint16_t count = host.MemoryRead16(count_address);
+    std::uint16_t count = guest_read<std::uint16_t>(count_address);
     std::uint64_t copied_pixels = 0;
     bool clipped_right = false;
 
@@ -2331,7 +2696,7 @@ struct PortableInterpreter::Impl {
         column += 1;
         count = static_cast<std::uint16_t>(count - 1);
         scratch = count;
-        host.MemoryWrite16(count_address, count);
+        guest_write<std::uint16_t>(count_address, count);
         // The comparison/clipping path plus its loop tail is roughly twenty
         // guest instructions. Preserve guest-time accounting while removing
         // the host-side dispatch cost.
@@ -2341,15 +2706,16 @@ struct PortableInterpreter::Impl {
         unsigned chunk = count & 7U;
         if (chunk == 0) chunk = 8;
         for (unsigned i = 0; i < chunk; ++i) {
-          const std::uint8_t palette_index = host.MemoryRead8(source++);
+          const std::uint8_t palette_index = guest_read<std::uint8_t>(source++);
           column += 1;
           const std::uint16_t pixel =
-              host.MemoryRead16(palette + std::uint32_t(palette_index) * 2);
+              guest_read<std::uint16_t>(palette +
+                                        std::uint32_t(palette_index) * 2);
           count = static_cast<std::uint16_t>(count - 1);
           scratch = count;
-          host.MemoryWrite16(destination, pixel);
+          guest_write<std::uint16_t>(destination, pixel);
           destination += 2;
-          host.MemoryWrite16(count_address, count);
+          guest_write<std::uint16_t>(count_address, count);
           ++copied_pixels;
           host.AddTicks(10);
 
@@ -2362,7 +2728,7 @@ struct PortableInterpreter::Impl {
             source += remainder;
             count = 0;
             scratch = remainder;
-            host.MemoryWrite16(count_address, 0);
+            guest_write<std::uint16_t>(count_address, 0);
             clipped_right = true;
             break;
           }
@@ -2421,7 +2787,7 @@ struct PortableInterpreter::Impl {
       return *it->second;
     }
 
-    const auto translate_start = cache_profile_enabled
+    const auto translate_start = (cache_profile_enabled || g_stall_profile)
                                      ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
     auto block = std::make_unique<IR::Block>(A32::Translate(
@@ -2452,9 +2818,33 @@ struct PortableInterpreter::Impl {
         const IR::Value value = inst.GetArg(i);
         prepared.args[i] = value;
         const std::uint8_t bit = std::uint8_t(1U << i);
+        if (value.IsEmpty()) {
+          continue;
+        }
+        if (value.GetType() == IR::Type::A32Reg) {
+          prepared.a32_register_mask |= bit;
+          prepared.payloads[i] = A32::RegNumber(value.GetA32RegRef());
+          continue;
+        }
+        if (value.GetType() == IR::Type::A32ExtReg) {
+          prepared.a32_ext_register_mask |= bit;
+          prepared.payloads[i] = static_cast<std::uint32_t>(value.GetA32ExtRegRef());
+          continue;
+        }
+        // Only an immediate NZCV operand means "the current CPSR flags".
+        // GetNZFromOp/GetNZCVFromOp results are also NZCV-typed, but they
+        // carry computed flags and must be read from the producer.
+        if ((legacy_nzcv_operands || value.IsImmediate()) &&
+            value.GetType() == IR::Type::NZCVFlags) {
+          prepared.nzcv_mask |= bit;
+          continue;
+        }
         if (!value.IsImmediate()) {
-          prepared.result_mask |= bit;
-          prepared.payloads[i] = value.GetInstRecursive()->GetName();
+          const IR::Inst *source = value.GetInstRecursive();
+          if (source) {
+            prepared.result_mask |= bit;
+            prepared.payloads[i] = source->GetName();
+          }
           continue;
         }
         switch (value.GetType()) {
@@ -2466,19 +2856,6 @@ struct PortableInterpreter::Impl {
           prepared.immediate_mask |= bit;
           prepared.payloads[i] = immediate(value);
           break;
-        case IR::Type::NZCVFlags:
-          prepared.nzcv_mask |= bit;
-          break;
-        case IR::Type::A32Reg:
-          prepared.a32_register_mask |= bit;
-          prepared.payloads[i] =
-              A32::RegNumber(value.GetA32RegRef());
-          break;
-        case IR::Type::A32ExtReg:
-          prepared.a32_ext_register_mask |= bit;
-          prepared.payloads[i] =
-              static_cast<std::uint32_t>(value.GetA32ExtRegRef());
-          break;
         default:
           // Register references, metadata, and Void placeholders retain the
           // raw IR::Value and are interpreted only by the opcode that owns
@@ -2486,15 +2863,19 @@ struct PortableInterpreter::Impl {
           break;
         }
       }
-      cached->instructions.push_back(prepared);
-    }
-    build_native_plan(*cached);
-    if (cached->native_instruction_count != 0) {
-      cached->native_entry = &Impl::execute_native_block;
-      ++native_blocks;
-    }
-    auto [it, inserted] = cache.emplace(key, std::move(cached));
+    cached->instructions.push_back(prepared);
+  }
+  cached->hook_pc = is_zenonia_hook_pc(loc.PC());
+  if (!aot_entries.empty()) aot_attach(*cached, key);
+  auto [it, inserted] = cache.emplace(key, std::move(cached));
     (void)inserted;
+    if (g_stall_profile) {
+      ++g_stall_translate_blocks;
+      g_stall_translate_ns += static_cast<std::uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - translate_start)
+              .count());
+    }
     if (cache_profile_enabled) {
       ++cache_misses;
       const auto translate_ns =
@@ -2554,10 +2935,25 @@ struct PortableInterpreter::Impl {
   Result result_for(
       const IR::Value &value,
       const std::vector<Result> &values) const {
-    if (value.IsImmediate()) return Result{immediate(value)};
+    if (value.IsEmpty()) return {};
+    if (value.IsImmediate()) {
+      switch (value.GetType()) {
+      case IR::Type::U1:
+      case IR::Type::U8:
+      case IR::Type::U16:
+      case IR::Type::U32:
+      case IR::Type::U64:
+        return Result{immediate(value)};
+      case IR::Type::NZCVFlags:
+        return Result{cpsr & 0xf0000000U, cpsr & 0xf0000000U, false, false, true};
+      default:
+        return {};
+      }
+    }
     const IR::Inst *source = value.GetInstRecursive();
+    if (!source) return {};
     const unsigned name = source->GetName();
-    if (name != 0 && name < values.size()) return values[name];
+    if (name < values.size()) return values[name];
     std::fprintf(stderr, "portable interpreter: missing IR value\n");
     return {};
   }
@@ -2570,7 +2966,7 @@ struct PortableInterpreter::Impl {
     if (inst.nzcv_mask & bit) return Result{cpsr & 0xf0000000U};
     if (inst.result_mask & bit) {
       const unsigned name = static_cast<unsigned>(inst.payloads[index]);
-      if (name != 0 && name < values.size()) return values[name];
+      if (name < values.size()) return values[name];
     }
     return result_for(inst.args[index], values);
   }
@@ -3123,76 +3519,89 @@ struct PortableInterpreter::Impl {
 
   bool execute_native_block(CachedBlock &block) {
     for (std::size_t i = 0; i < block.instructions.size();) {
-      if (block.native_spans[i] ==
-          kNativeRegArithmeticMemoryLoadExtendStore) {
-        execute_native_arith_memory_load_extend(block, i, true, true);
-        ++native_span_hits;
-        native_instructions += 5;
-        i += 5;
-      } else if (block.native_spans[i] ==
-                 kNativeArithmeticMemoryLoadExtendStore) {
-        execute_native_arith_memory_load_extend(block, i, false, true);
-        ++native_span_hits;
-        native_instructions += 4;
-        i += 4;
-      } else if (block.native_spans[i] == kNativeMemoryLoadExtendStore) {
-        execute_native_memory_load_extend(block, i, true);
-        ++native_span_hits;
-        native_instructions += 3;
-        i += 3;
-      } else if (block.native_spans[i] ==
-                 kNativeRegArithmeticMemoryLoadExtend) {
-        execute_native_arith_memory_load_extend(block, i, true, false);
-        ++native_span_hits;
-        native_instructions += 4;
-        i += 4;
-      } else if (block.native_spans[i] ==
-                 kNativeArithmeticMemoryLoadExtend) {
-        execute_native_arith_memory_load_extend(block, i, false, false);
-        ++native_span_hits;
-        native_instructions += 3;
-        i += 3;
-      } else if (block.native_spans[i] == kNativeMemoryLoadExtend) {
-        execute_native_memory_load_extend(block, i, false);
-        ++native_span_hits;
-        native_instructions += 2;
-        i += 2;
-      } else
-      if (block.native_spans[i] == kNativeRegArithmeticMemoryLoadStore) {
-        execute_native_arith_memory_load_store(block, i, true);
-        ++native_span_hits;
-        native_instructions += 4;
-        i += 4;
-      } else if (block.native_spans[i] ==
-                 kNativeArithmeticMemoryLoadStore) {
-        execute_native_arith_memory_load_store(block, i, false);
-        ++native_span_hits;
-        native_instructions += 3;
-        i += 3;
-      } else if (block.native_spans[i] == kNativeMemoryLoadStore) {
-        execute_native_memory_load_store(block, i);
-        ++native_span_hits;
-        native_instructions += 2;
-        i += 2;
-      } else if (block.native_spans[i] == kNativeRegArithmeticStore) {
-        execute_native_reg_arith_store(block, i);
-        ++native_span_hits;
-        native_instructions += 3;
-        i += 3;
-      } else if (block.native_spans[i] == kNativeArithmeticStore) {
-        execute_native_arith_store(block, i);
-        ++native_span_hits;
-        native_instructions += 2;
-        i += 2;
-      } else if (block.native_spans[i] == kNativeNzcvStore) {
-        execute_native_nzcv_store(block, i);
-        ++native_span_hits;
-        native_instructions += 2;
-        i += 2;
-      } else {
-        const PreparedInstruction &instruction = block.instructions[i++];
-        block.values[instruction.name] =
-            execute(instruction, block.values, block.end_location);
+      // A dense switch lets the compiler emit a single indirect jump instead
+      // of walking a chain of equality tests on the hottest loop in the
+      // interpreter. Span kinds and their instruction strides must stay in
+      // sync with the span builder above.
+      switch (block.native_spans[i]) {
+        case kNativeRegArithmeticMemoryLoadExtendStore:
+          execute_native_arith_memory_load_extend(block, i, true, true);
+          ++native_span_hits;
+          native_instructions += 5;
+          i += 5;
+          break;
+        case kNativeArithmeticMemoryLoadExtendStore:
+          execute_native_arith_memory_load_extend(block, i, false, true);
+          ++native_span_hits;
+          native_instructions += 4;
+          i += 4;
+          break;
+        case kNativeMemoryLoadExtendStore:
+          execute_native_memory_load_extend(block, i, true);
+          ++native_span_hits;
+          native_instructions += 3;
+          i += 3;
+          break;
+        case kNativeRegArithmeticMemoryLoadExtend:
+          execute_native_arith_memory_load_extend(block, i, true, false);
+          ++native_span_hits;
+          native_instructions += 4;
+          i += 4;
+          break;
+        case kNativeArithmeticMemoryLoadExtend:
+          execute_native_arith_memory_load_extend(block, i, false, false);
+          ++native_span_hits;
+          native_instructions += 3;
+          i += 3;
+          break;
+        case kNativeMemoryLoadExtend:
+          execute_native_memory_load_extend(block, i, false);
+          ++native_span_hits;
+          native_instructions += 2;
+          i += 2;
+          break;
+        case kNativeRegArithmeticMemoryLoadStore:
+          execute_native_arith_memory_load_store(block, i, true);
+          ++native_span_hits;
+          native_instructions += 4;
+          i += 4;
+          break;
+        case kNativeArithmeticMemoryLoadStore:
+          execute_native_arith_memory_load_store(block, i, false);
+          ++native_span_hits;
+          native_instructions += 3;
+          i += 3;
+          break;
+        case kNativeMemoryLoadStore:
+          execute_native_memory_load_store(block, i);
+          ++native_span_hits;
+          native_instructions += 2;
+          i += 2;
+          break;
+        case kNativeRegArithmeticStore:
+          execute_native_reg_arith_store(block, i);
+          ++native_span_hits;
+          native_instructions += 3;
+          i += 3;
+          break;
+        case kNativeArithmeticStore:
+          execute_native_arith_store(block, i);
+          ++native_span_hits;
+          native_instructions += 2;
+          i += 2;
+          break;
+        case kNativeNzcvStore:
+          execute_native_nzcv_store(block, i);
+          ++native_span_hits;
+          native_instructions += 2;
+          i += 2;
+          break;
+        default: {
+          const PreparedInstruction &instruction = block.instructions[i++];
+          block.values[instruction.name] =
+              execute(instruction, block.values, block.end_location);
+          break;
+        }
       }
       if (!(!pending_halt)) return false;
     }
@@ -3220,6 +3629,8 @@ struct PortableInterpreter::Impl {
     return false;
   }
 
+#include "portable_aot.inc"
+
   Dynarmic::HaltReason run(bool single_step) {
     host.clear_pending_halt_reason();
     std::size_t blocks_executed = 0;
@@ -3231,75 +3642,7 @@ struct PortableInterpreter::Impl {
       // can never be reused after such a fast path changes the guest PC.
       CachedBlock *const linked_candidate = direct_target_block;
       direct_target_block = nullptr;
-      if (!single_step && run_zenonia_font_command_stream()) {
-        if (!(!pending_halt)) return pending_halt;
-        if (host.GetTicksRemaining() == 0)
-          return static_cast<Dynarmic::HaltReason>(0);
-        continue;
-      }
-      if (!single_step && run_zenonia_font_rle_scan_loop()) {
-        if (!(!pending_halt)) return pending_halt;
-        if (host.GetTicksRemaining() == 0)
-          return static_cast<Dynarmic::HaltReason>(0);
-        continue;
-      }
-      if (!single_step && run_zenonia_rgb565_eighth_blend_loop()) {
-        if (!(!pending_halt)) return pending_halt;
-        if (host.GetTicksRemaining() == 0)
-          return static_cast<Dynarmic::HaltReason>(0);
-        continue;
-      }
-      if (!single_step &&
-          run_zenonia_rgb565_eleven_sixteenths_blend_loop()) {
-        if (!(!pending_halt)) return pending_halt;
-        if (host.GetTicksRemaining() == 0)
-          return static_cast<Dynarmic::HaltReason>(0);
-        continue;
-      }
-      if (!single_step && run_zenonia_byte_threshold_loop()) {
-        if (!(!pending_halt)) return pending_halt;
-        if (host.GetTicksRemaining() == 0)
-          return static_cast<Dynarmic::HaltReason>(0);
-        continue;
-      }
-      if (!single_step && run_zenonia_font_loop()) {
-        if (!(!pending_halt)) return pending_halt;
-        if (host.GetTicksRemaining() == 0)
-          return static_cast<Dynarmic::HaltReason>(0);
-        continue;
-      }
-      if (!single_step && run_zenonia_font_min_blend_loop()) {
-        if (!(!pending_halt)) return pending_halt;
-        if (host.GetTicksRemaining() == 0)
-          return static_cast<Dynarmic::HaltReason>(0);
-        continue;
-      }
-      if (!single_step && run_zenonia_font_scaled_add_loop()) {
-        if (!(!pending_halt)) return pending_halt;
-        if (host.GetTicksRemaining() == 0)
-          return static_cast<Dynarmic::HaltReason>(0);
-        continue;
-      }
-      if (!single_step && run_zenonia_font_alpha_add_loop()) {
-        if (!(!pending_halt)) return pending_halt;
-        if (host.GetTicksRemaining() == 0)
-          return static_cast<Dynarmic::HaltReason>(0);
-        continue;
-      }
-      if (!single_step && run_zenonia_font_matrix_blend_loop()) {
-        if (!(!pending_halt)) return pending_halt;
-        if (host.GetTicksRemaining() == 0)
-          return static_cast<Dynarmic::HaltReason>(0);
-        continue;
-      }
-      if (!single_step && run_zenonia_font_average_blend_loop()) {
-        if (!(!pending_halt)) return pending_halt;
-        if (host.GetTicksRemaining() == 0)
-          return static_cast<Dynarmic::HaltReason>(0);
-        continue;
-      }
-      if (!single_step &&
-          run_zenonia_font_clipped_average_blend_loop()) {
+      if (dispatch_zenonia_hook(location.PC(), single_step)) {
         if (!(!pending_halt)) return pending_halt;
         if (host.GetTicksRemaining() == 0)
           return static_cast<Dynarmic::HaltReason>(0);
@@ -3321,10 +3664,17 @@ struct PortableInterpreter::Impl {
       CachedBlock &cached =
           linked_candidate != nullptr ? *linked_candidate
                                       : block_for(location);
+      if (aot_chain_enabled && cached.aot_fn != nullptr && !single_step &&
+          cached.condition == IR::Cond::AL) {
+        Dynarmic::HaltReason halt{};
+        if (run_aot_chain(&cached, direct_target_block, halt)) return halt;
+        continue;
+      }
       if (aot_profile_enabled) {
         ++cached.execution_count;
         if (++profiled_blocks == next_profile_report) {
-          report_hot_blocks();
+          if (aot_emit_path.empty()) report_hot_blocks();
+          else aot_emit_source();
           next_profile_report += 1U << 26;
         }
       }
@@ -3342,6 +3692,8 @@ struct PortableInterpreter::Impl {
         }
       }
       bool used_direct_terminal = false;
+      CachedBlock **link_slot = nullptr;
+      IR::LocationDescriptor link_target{0};
       if (cached.condition != IR::Cond::AL &&
           !condition_passed(cached.condition, cpsr)) {
         set_location(cached.condition_failed_location);
@@ -3363,11 +3715,31 @@ struct PortableInterpreter::Impl {
         }
         host.AddTicks(cached.cycles);
         record_perf(cached.instructions.size(), cached.cycles);
-        if (cached.direct_terminal == CachedBlock::DirectTerminal::Link) {
+        using DT = CachedBlock::DirectTerminal;
+        switch (cached.direct_terminal) {
+        case DT::Link:
           set_location(cached.direct_target);
           used_direct_terminal = true;
-        } else if (!apply_terminal(cached.terminal)) {
-          return pending_halt;
+          link_slot = &cached.direct_target_block;
+          link_target = cached.direct_target;
+          break;
+        case DT::Dispatch:
+          break;
+        case DT::If: {
+          const bool taken = condition_passed(cached.if_cond, cpsr);
+          const CachedBlock::SimpleTerminal &arm =
+              taken ? cached.if_then : cached.if_else;
+          if (arm.kind == DT::Link) {
+            set_location(arm.target);
+            used_direct_terminal = true;
+            link_slot = taken ? &cached.if_then_block : &cached.if_else_block;
+            link_target = arm.target;
+          }
+          break;
+        }
+        default:
+          if (!apply_terminal(cached.terminal)) return pending_halt;
+          break;
         }
         if (!(!pending_halt))
           return pending_halt;
@@ -3381,12 +3753,11 @@ struct PortableInterpreter::Impl {
       if (single_step) return Dynarmic::HaltReason::Step;
       if (host.GetTicksRemaining() == 0) return static_cast<Dynarmic::HaltReason>(0);
       if (used_direct_terminal) {
-        if (cached.direct_target_block == nullptr) {
-          cached.direct_target_block =
-              &block_for(A32::LocationDescriptor{cached.direct_target});
+        if (*link_slot == nullptr) {
+          *link_slot = &block_for(A32::LocationDescriptor{link_target});
           if (cache_profile_enabled) ++direct_link_resolves;
         }
-        direct_target_block = cached.direct_target_block;
+        direct_target_block = *link_slot;
       }
     }
   }
@@ -3403,12 +3774,51 @@ std::uint32_t PortableInterpreter::cpsr() const { return impl->cpsr; }
 void PortableInterpreter::set_cpsr(std::uint32_t value) { impl->cpsr = value; }
 std::uint32_t PortableInterpreter::fpscr() const { return impl->fpscr; }
 void PortableInterpreter::set_fpscr(std::uint32_t value) { impl->fpscr = value; }
-void PortableInterpreter::invalidate_cache_range(std::uint32_t, std::uint32_t) {
-  impl->cache.clear();
-  // CachedBlock objects are owned by `cache`; every L1 pointer becomes stale
-  // when guest code invalidation clears that map.
+void PortableInterpreter::invalidate_cache_range(std::uint32_t start,
+                                                 std::uint32_t size) {
+  // Lazy dyld binding patches a few stub bytes the first time each import is
+  // called, which often happens while a new room loads. Dropping only the
+  // overlapping blocks avoids retranslating the whole game at that moment.
+  auto &cache = impl->cache;
+  const std::uint64_t inval_start = start;
+  const std::uint64_t inval_end = inval_start + std::max<std::uint32_t>(size, 1);
+  std::unordered_set<const Impl::CachedBlock *> removed;
+  for (auto it = cache.begin(); it != cache.end();) {
+    const std::uint64_t block_start =
+        A32::LocationDescriptor{it->second->ir->Location()}.PC();
+    std::uint64_t block_end =
+        A32::LocationDescriptor{it->second->end_location}.PC();
+    if (block_end <= block_start) block_end = block_start + 4;
+    if (block_start < inval_end && inval_start < block_end) {
+      removed.insert(it->second.get());
+      it = cache.erase(it);
+    } else {
+      ++it;
+    }
+  }
   impl->block_l1 = {};
+  if (impl->cache_profile_enabled) {
+    std::fprintf(stderr,
+                 "Portable cache: invalidate %#x+%u removed=%zu kept=%zu\n",
+                 start, size, removed.size(), cache.size());
+  }
+  if (removed.empty()) return;
+  for (auto &entry : cache) {
+    auto &block = *entry.second;
+    if (removed.count(block.direct_target_block)) block.direct_target_block = nullptr;
+    if (removed.count(block.if_then_block)) block.if_then_block = nullptr;
+    if (removed.count(block.if_else_block)) block.if_else_block = nullptr;
+  }
 }
 Dynarmic::HaltReason PortableInterpreter::run(bool single_step) { return impl->run(single_step); }
 
 } // namespace touchHLE::cpu
+
+extern "C" void touchHLE_portable_take_translate_stats(std::uint64_t *blocks,
+                                                        std::uint64_t *ns) {
+  using namespace touchHLE::cpu;
+  *blocks = g_stall_translate_blocks;
+  *ns = g_stall_translate_ns;
+  g_stall_translate_blocks = 0;
+  g_stall_translate_ns = 0;
+}

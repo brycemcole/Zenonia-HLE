@@ -84,8 +84,9 @@ macro_rules! echo {
 
             use std::io::Write;
             if let Some(mut log_file) = $crate::log::get_log_file() {
-                let _ = log_file.write_all(formatted_str.as_bytes());
-                let _ = log_file.write_all(b"\n");
+                let mut line = formatted_str;
+                line.push('\n');
+                let _ = log_file.write_all(line.as_bytes());
             }
         }
     };

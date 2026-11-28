@@ -66,6 +66,15 @@ pub const CLASSES: ClassExports = objc_classes! {
     });
     let new = env.objc.alloc_object(this, host_object, &mut env.mem);
 
+    if std::env::var_os("TOUCHHLE_LOG_TIMERS").is_some() {
+        echo!(
+            "TIMER new {} interval {}s selector {}",
+            if repeats { "repeating" } else { "single-use" },
+            ns_interval,
+            selector.as_str(&env.mem),
+        );
+    }
+
     log_dbg!(
         "New {} timer {:?}, interval {}s, target [{:?} {}], user info {:?}",
         if repeats { "repeating" } else { "single-use" },
@@ -215,6 +224,14 @@ pub(super) fn handle_timer(env: &mut Environment, timer: id) -> Option<Instant> 
     }
 
     let overdue_by = now.duration_since(due_by);
+    if std::env::var_os("TOUCHHLE_LOG_TIMERS").is_some() && ns_interval > 0.001 {
+        echo!(
+            "TIMERFIRE t={:.1} {} overdue={:.1}ms",
+            crate::stall::now_ms(),
+            selector.as_str(&env.mem),
+            overdue_by.as_secs_f64() * 1000.0
+        );
+    }
 
     // Timer may be released when it's invalidated, so we need to retain it so
     // it's still around to pass to the timer target.

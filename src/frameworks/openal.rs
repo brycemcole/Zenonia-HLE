@@ -135,6 +135,12 @@ fn alcOpenDevice(env: &mut Environment, devicename: ConstPtr<u8>) -> MutPtr<Gues
     }
 
     let res = unsafe { al::alcOpenDevice(std::ptr::null()) };
+    let res = if res.is_null() {
+        log!("warning: no host audio device, falling back to the OpenAL null device; audio is muted");
+        unsafe { al::alcOpenDevice(b"null\0".as_ptr() as *const _) }
+    } else {
+        res
+    };
     if res.is_null() {
         log_dbg!("alcOpenDevice(NULL) returned NULL");
         return Ptr::null();

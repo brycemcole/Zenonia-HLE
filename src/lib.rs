@@ -49,6 +49,7 @@ mod objc;
 mod options;
 mod paths;
 mod stack;
+mod stall;
 mod window;
 
 // Environment is used very frequently used and used to be in this module, so
@@ -110,6 +111,9 @@ pub extern "C" fn SDL_main(
             ipa,
             "--fullscreen".to_owned(),
             "--landscape-right".to_owned(),
+            // The direct EAGL path presents the save-slot screen a quarter
+            // turn off on the iOS host; the compositor path is correct.
+            "--force-composition".to_owned(),
             "--no-error-popup".to_owned(),
         ]
     };

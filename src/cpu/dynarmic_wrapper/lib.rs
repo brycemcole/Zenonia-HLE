@@ -72,5 +72,5 @@ extern "C" {
         mem: *mut touchHLE_Mem,
         ticks: Option<&mut u64>,
     ) -> i32;
-
+    pub fn touchHLE_portable_take_translate_stats(blocks: *mut u64, ns: *mut u64);
 }

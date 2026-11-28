@@ -86,13 +86,26 @@ fn CFRunLoopTimerCreate(
         .unwrap()
         .as_secs_f64();
     let fire_date = if callout.addr_without_thumb_bit() == 0xd77cc {
-        env.options
-            .zenonia_frame_timer_ms
-            .map_or(fire_date, |milliseconds| now + milliseconds / 1000.0)
+        if crate::options::benchmark_uncapped() {
+            now
+        } else {
+            env.options
+                .zenonia_frame_timer_ms
+                .map_or(fire_date, |milliseconds| now + milliseconds / 1000.0)
+        }
     } else {
         fire_date
     };
     let first_fire_delay = Duration::from_secs_f64((fire_date - now).max(0.0));
+    if std::env::var_os("TOUCHHLE_LOG_TIMERS").is_some() {
+        echo!(
+            "CFTIMER t={:.1} callout {:#x} interval {} delay {:?}",
+            crate::stall::now_ms(),
+            callout.addr_without_thumb_bit(),
+            interval,
+            first_fire_delay
+        );
+    }
     ns_timer::set_initial_fire_delay(env, timer, first_fire_delay);
     // Core Foundation's Create Rule requires the caller to own the result.
     retain(env, timer)

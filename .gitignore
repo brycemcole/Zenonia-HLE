@@ -47,3 +47,7 @@ codesign*
 dev-scripts/patch-zenonia3-gameplay.py
 dev-scripts/__pycache__/
 *.pyc
+
+/diagnostics/
+/.shots/
+/candidate.patch

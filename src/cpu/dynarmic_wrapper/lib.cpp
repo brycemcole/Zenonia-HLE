@@ -20,6 +20,8 @@
 // for a performance ceiling experiment with an explicit build flag.
 #if defined(TOUCHHLE_FORCE_DYNARMIC_JIT)
 #define TOUCHHLE_PORTABLE_CPU 0
+#elif TARGET_OS_SIMULATOR
+#define TOUCHHLE_PORTABLE_CPU 0
 #else
 #define TOUCHHLE_PORTABLE_CPU TARGET_OS_IPHONE
 #endif
@@ -82,6 +84,14 @@ public:
 
   void clear_pending_halt_reason() override {
     pending_halt = static_cast<Dynarmic::HaltReason>(0);
+  }
+
+  std::uint8_t *portable_direct_memory() const override {
+    return direct_memory;
+  }
+
+  std::uint64_t portable_direct_memory_null_segment_size() const override {
+    return null_segment_size;
   }
 
   void configure_portable_direct_memory(void *ptr, size_t null_page_count) {
@@ -351,8 +361,15 @@ public:
     interpreter = std::make_unique<PortableInterpreter>(env);
 #else
     if (std::getenv("TOUCHHLE_USE_INTERPRETER") != nullptr) {
-      (void)direct_memory_access_ptr;
-      (void)null_page_count;
+      // Mirror the iOS device configuration so Simulator/Mac measurements of
+      // the portable interpreter are representative of the phone.
+      if (direct_memory_access_ptr &&
+          std::getenv("TOUCHHLE_DISABLE_PORTABLE_DIRECT_MEMORY") == nullptr) {
+        env.configure_portable_direct_memory(direct_memory_access_ptr,
+                                             null_page_count);
+        std::fprintf(stderr,
+                     "touchHLE portable CPU (forced): direct guest memory enabled\n");
+      }
       interpreter = std::make_unique<PortableInterpreter>(env);
       return;
     }

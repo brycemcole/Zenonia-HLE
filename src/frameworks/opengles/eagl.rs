@@ -288,6 +288,25 @@ pub const CLASSES: ClassExports = objc_classes! {
     // The presented frame should be displayed ASAP, but the next one must be
     // delayed, so this needs to be checked before returning.
     let sleep_for = limit_framerate(&mut env.objc.borrow_mut::<EAGLContextHostObject>(this).next_frame_due, &env.options);
+    if crate::stall::enabled() {
+        crate::stall::frame_presented();
+    }
+    if std::env::var_os("TOUCHHLE_LOG_TIMERS").is_some() {
+        echo!("PRESENT t={:.1} sleep={:?}", crate::stall::now_ms(), sleep_for);
+    }
+    if std::env::var_os("TOUCHHLE_LOG_FRAME_GAPS").is_some() {
+        use std::sync::Mutex;
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let now = Instant::now();
+        let mut last = LAST.lock().unwrap();
+        if let Some(prev) = *last {
+            let gap = now - prev;
+            if gap > Duration::from_millis(80) {
+                echo!("FRAMEGAP {:.0}ms", gap.as_secs_f64() * 1000.0);
+            }
+        }
+        *last = Some(now);
+    }
 
     if env.options.print_fps {
         env
@@ -323,6 +342,23 @@ pub const CLASSES: ClassExports = objc_classes! {
         return false;
     };
 
+    // Test-only: when the file named by TOUCHHLE_FRAME_DUMP exists, replace
+    // it with a PPM of the current renderbuffer.
+    if let Some(path) = std::env::var_os("TOUCHHLE_FRAME_DUMP") {
+        if std::path::Path::new(&path).exists() {
+            let mut gles = super::sync_context(&mut env.framework_state.opengles, &mut env.objc, env.window.as_mut().unwrap(), env.current_thread);
+            let (pixels, width, height) = unsafe { read_renderbuffer(gles.as_mut(), Vec::new()) };
+            let mut ppm = format!("P6\n{} {}\n255\n", width, height).into_bytes();
+            for row in (0..height as usize).rev() {
+                for px in pixels[row * width as usize * 4..(row + 1) * width as usize * 4].chunks(4) {
+                    ppm.extend_from_slice(&px[..3]);
+                }
+            }
+            let _ = std::fs::write(&path, ppm);
+            let _ = std::fs::rename(&path, std::path::Path::new(&path).with_extension("ppm"));
+        }
+    }
+
     let zenonia_native_fast_path = env.options.zenonia_native_fast_path;
     let zenonia_fast_path_ready = env
         .objc
@@ -334,6 +370,14 @@ pub const CLASSES: ClassExports = objc_classes! {
     // supplied a substantive frame.
     let use_direct_path = drawable == fullscreen_layer
         && (!zenonia_native_fast_path || zenonia_fast_path_ready);
+    if std::env::var_os("TOUCHHLE_LOG_PRESENT_PATH").is_some() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static LAST: AtomicU8 = AtomicU8::new(255);
+        let path = if use_direct_path { 0 } else if fullscreen_layer != nil { 1 } else { 2 };
+        if LAST.swap(path, Ordering::Relaxed) != path {
+            echo!("PRESENT path={} (0=direct 1=skip 2=composite)", path);
+        }
+    }
     if use_direct_path {
         log_dbg!(
             "Layer {:?} is the fullscreen layer, presenting renderbuffer {:?} directly (fast path).",
@@ -388,6 +432,11 @@ pub const CLASSES: ClassExports = objc_classes! {
             && !zenonia_fast_path_ready
             && zenonia_frame_has_game_content(&pixels_vec);
         present_pixels(env, drawable, pixels_vec, width, height);
+        // Zenonia's area transitions present several frames per run-loop
+        // iteration, and the run loop is otherwise the only place that
+        // composites. Without this the screen freezes until the game returns
+        // to the run loop. The compositor still limits itself to 60Hz.
+        crate::frameworks::core_animation::recomposite_if_necessary(env, false);
         if game_frame_ready {
             mark_zenonia_fast_path_ready();
             env.objc
@@ -463,6 +512,9 @@ fn zenonia_frame_has_game_content(pixels: &[u8]) -> bool {
 /// slop is not desirable, because if the game is running slowly for a long time
 /// and suddenly speeds back up, it will then run too fast for a long time.
 fn limit_framerate(next_frame_due: &mut Option<Instant>, options: &Options) -> Option<Duration> {
+    if crate::options::benchmark_uncapped() {
+        return None;
+    }
     let interval = {
         let fps = options.fps_limit?;
         1.0 / fps

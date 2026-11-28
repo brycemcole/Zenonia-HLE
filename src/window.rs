@@ -134,7 +134,7 @@ pub enum FingerId {
     DpadToTouch,
 }
 pub type Coords = (f32, f32);
-const MINIMUM_GUEST_TOUCH_HOLD: Duration = Duration::from_millis(50);
+const MINIMUM_GUEST_TOUCH_HOLD: Duration = Duration::from_millis(0);
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum ZenoniaKeyboardAction {
@@ -263,6 +263,11 @@ type NativeTouchPollFn =
 
 #[cfg(target_os = "ios")]
 type NativeTouchReportFn = unsafe extern "C" fn(f32, f32, f32, f32);
+
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn UIKit_GL_PresentCurrentDrawable();
+}
 
 #[cfg(target_os = "ios")]
 struct NativeTouchBridge {
@@ -745,17 +750,24 @@ impl Window {
                         let coords = parts
                             .next()
                             .and_then(|x| x.trim().parse::<f32>().ok())
-                            .zip(parts.next().and_then(|y| y.trim().parse::<f32>().ok()))
-                            .filter(|_| parts.next().is_none());
-                        if let Some(coords) = coords {
+                            .zip(parts.next().and_then(|y| y.trim().parse::<f32>().ok()));
+                        let hold_ms = match parts.next() {
+                            None => Some(100),
+                            Some(ms) => ms.trim().parse::<u64>().ok(),
+                        };
+                        let coords = coords.zip(hold_ms).filter(|_| parts.next().is_none());
+                        if let Some((coords, hold_ms)) = coords {
                             echo!("Scripted tap-file command queued at {:?}.", coords);
                             self.event_queue
                                 .push_back(Event::TouchesDown(HashMap::from([(
                                     FingerId::Touch(1),
                                     coords,
                                 )])));
-                            self.scripted_tap_file_releases
-                                .push_back((now + Duration::from_millis(100), coords));
+                            let release = now + Duration::from_millis(hold_ms);
+                            let index = self
+                                .scripted_tap_file_releases
+                                .partition_point(|(scheduled, _)| *scheduled <= release);
+                            self.scripted_tap_file_releases.insert(index, (release, coords));
                         } else {
                             echo!("Ignoring invalid scripted tap-file command: {:?}.", line);
                         }
@@ -1783,6 +1795,11 @@ impl Window {
     /// Swap front-buffer and back-buffer so the result of OpenGL rendering is
     /// presented.
     pub fn swap_window(&self) {
+        #[cfg(target_os = "ios")]
+        unsafe {
+            UIKit_GL_PresentCurrentDrawable();
+        }
+        #[cfg(not(target_os = "ios"))]
         self.window.gl_swap_window();
     }
 

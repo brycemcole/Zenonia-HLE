@@ -355,3 +355,27 @@ fn parse_dump_options(options: &str) -> Result<DumpingOptions, String> {
     }
     Ok(dumping_options)
 }
+
+/// Test-only benchmark switch. When `TOUCHHLE_BENCH_UNCAP_FILE` names a file
+/// that exists, Zenonia's frame timer and the presentation limiter are
+/// bypassed so frame rate measures raw emulation throughput.
+pub fn benchmark_uncapped() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::OnceLock;
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let Some(path) = PATH
+        .get_or_init(|| std::env::var_os("TOUCHHLE_BENCH_UNCAP_FILE").map(Into::into))
+        .as_ref()
+    else {
+        return false;
+    };
+    let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1000;
+    if now_ms - LAST_CHECK_MS.load(Ordering::Relaxed) >= 250 {
+        LAST_CHECK_MS.store(now_ms, Ordering::Relaxed);
+        ACTIVE.store(path.exists(), Ordering::Relaxed);
+    }
+    ACTIVE.load(Ordering::Relaxed)
+}

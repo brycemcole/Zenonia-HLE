@@ -19,6 +19,15 @@ use al_types::*;
 
 static OPENALMANAGER_INSTANCE_EXISTS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+const AL_GAIN_PARAM: ALenum = 0x100A;
+
+/// Test-only switch: TOUCHHLE_MUTE keeps the host listener gain at zero.
+fn muted() -> bool {
+    static MUTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MUTED.get_or_init(|| std::env::var_os("TOUCHHLE_MUTE").is_some())
+}
+
 pub struct OpenALManager {}
 impl OpenALManager {
     pub fn new() -> Result<Self, String> {
@@ -46,6 +55,12 @@ pub struct OpenALContext {
 impl OpenALContext {
     pub fn new(_manager: &mut OpenALManager) -> Result<Self, String> {
         let device = unsafe { al_sys::alcOpenDevice(std::ptr::null()) };
+        let device = if device.is_null() {
+            log!("warning: no host audio device, falling back to the OpenAL null device; audio is muted");
+            unsafe { al_sys::alcOpenDevice(b"null\0".as_ptr() as *const _) }
+        } else {
+            device
+        };
         if device.is_null() {
             return Err("Could not open OpenAL device".to_string());
         }
@@ -77,6 +92,9 @@ impl OpenALContext {
         // check ourselves.
         let ret = unsafe { al_sys::alcMakeContextCurrent(self.context) };
         assert!(ret == ALC_TRUE);
+        if muted() {
+            unsafe { al_sys::alListenerf(AL_GAIN_PARAM, 0.0) };
+        }
         OpenAL {
             _al_lifetime: PhantomData,
         }
@@ -139,6 +157,7 @@ impl OpenAL<'_> {
     }
 
     pub unsafe fn Listenerf(&self, param: ALenum, value: ALfloat) {
+        let value = if param == AL_GAIN_PARAM && muted() { 0.0 } else { value };
         al_sys::alListenerf(param, value)
     }
     pub unsafe fn Listener3f(

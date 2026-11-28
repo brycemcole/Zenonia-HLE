@@ -132,6 +132,13 @@ fn main() {
     if env::var_os("TOUCHHLE_FORCE_DYNARMIC_JIT").is_some() {
         wrapper_build.define("TOUCHHLE_FORCE_DYNARMIC_JIT", None);
     }
+    // The portable interpreter is the steady-state bottleneck on devices that
+    // cannot use the JIT, so favour speed over size for this translation unit.
+    // cc defaults to -O2 in release; -O3 unlocks more aggressive inlining of
+    // the fused native span helpers into the dispatch loop.
+    if !cfg!(debug_assertions) {
+        wrapper_build.opt_level(3);
+    }
     wrapper_build
         .file(package_root.join("lib.cpp"))
         .file(package_root.join("portable_interpreter.cpp"))
@@ -145,4 +152,6 @@ fn main() {
     rerun_if_changed(&package_root.join("lib.cpp"));
     rerun_if_changed(&package_root.join("portable_interpreter.cpp"));
     rerun_if_changed(&package_root.join("portable_interpreter.h"));
+    rerun_if_changed(&package_root.join("portable_aot.inc"));
+    rerun_if_changed(&package_root.join("zenonia3_aot_blocks.inc"));
 }

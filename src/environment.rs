@@ -1608,7 +1608,18 @@ impl Environment {
                             svc_pc,
                             svc,
                         ) {
-                            f.call_from_guest(self);
+                            if crate::stall::enabled() {
+                                let guest_before = crate::stall::guest_total();
+                                crate::stall::host_enter();
+                                f.call_from_guest(self);
+                                let name = self.dyld.svc_symbol(svc);
+                                crate::stall::host_exit(
+                                    name,
+                                    crate::stall::guest_total().saturating_sub(guest_before),
+                                );
+                            } else {
+                                f.call_from_guest(self);
+                            }
                             if let Some(len) = self.options.zero_stack_after_guest_to_host_call {
                                 log_once!("Applying zeroing of stack after guest to host call.");
                                 let start = self.cpu.regs()[cpu::Cpu::SP] - len;
@@ -1647,9 +1658,13 @@ impl Environment {
                 .remaining_ticks
                 .is_none_or(|remaining_ticks| remaining_ticks > 0)
             {
+                let guest_start = crate::stall::enabled().then(Instant::now);
                 let state = self
                     .cpu
                     .run_or_step(&mut self.mem, self.remaining_ticks.as_mut());
+                if let Some(start) = guest_start {
+                    crate::stall::add_guest(self.current_thread, start.elapsed());
+                }
 
                 match self.handle_cpu_state(state) {
                     ThreadNextAction::Continue => {
@@ -1856,6 +1871,9 @@ impl Environment {
                 let duration = next_awakening.duration_since(Instant::now());
                 log_dbg!("All threads blocked/asleep, sleeping for {:?}.", duration);
                 std::thread::sleep(duration);
+                if crate::stall::enabled() {
+                    crate::stall::add_sleep(duration);
+                }
                 // Try again, there should be some thread awake now (or
                 // there will be soon, since timing is approximate).
                 continue;

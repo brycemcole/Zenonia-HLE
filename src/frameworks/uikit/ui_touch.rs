@@ -6,7 +6,7 @@
 //! `UITouch`.
 
 use super::ui_event;
-use crate::frameworks::core_graphics::{CGPoint, CGRect};
+use crate::frameworks::core_graphics::{CGFloat, CGPoint, CGRect};
 use crate::frameworks::foundation::{NSInteger, NSTimeInterval, NSUInteger};
 use crate::mem::MutVoidPtr;
 use crate::objc::{
@@ -236,7 +236,17 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
             continue;
         };
 
-        let view: id = msg![env; window hitTest:location_in_window withEvent:event];
+        let mut view: id = msg![env; window hitTest:location_in_window withEvent:event];
+        // Zenonia's main menu covers the screen with an empty UIButton for
+        // about 46 game frames after the buttons have finished animating in,
+        // swallowing every tap. It has no actions, so let touches through.
+        if view != nil
+            && env.bundle.bundle_identifier() == "com.gamevil.zenonia3"
+            && is_empty_fullscreen_button(env, view, window)
+        {
+            () = msg![env; view setUserInteractionEnabled:false];
+            view = msg![env; window hitTest:location_in_window withEvent:event];
+        }
         if view == nil {
             log!(
                 "Couldn't find a view for touch at {:?} in window {:?}, discarding",
@@ -309,6 +319,15 @@ fn handle_touches_down(env: &mut Environment, map: HashMap<FingerId, Coords>) {
             touches,
             event
         );
+        if std::env::var_os("TOUCHHLE_LOG_TOUCH_TARGET").is_some() {
+            let class = msg![env; view class];
+            echo!(
+                "TOUCHDOWN t={:.1} view={:?} class={}",
+                crate::stall::now_ms(),
+                view,
+                env.objc.get_class_name(class)
+            );
+        }
         let _: () = msg![env; view touchesBegan:touches withEvent:event];
     }
 
@@ -490,4 +509,21 @@ fn handle_touches_up(env: &mut Environment, map: HashMap<FingerId, Coords>) {
     }
 
     release(env, pool);
+}
+
+fn is_empty_fullscreen_button(env: &mut Environment, view: id, window: id) -> bool {
+    let button_class = env.objc.get_known_class("UIButton", &mut env.mem);
+    let class: id = msg![env; view class];
+    if class != button_class
+        || super::ui_view::ui_control::has_action_targets(env, view)
+    {
+        return false;
+    }
+    let view_bounds: CGRect = msg![env; view bounds];
+    let window_bounds: CGRect = msg![env; window bounds];
+    let covers = |view: CGFloat, window: CGFloat| view >= window * 0.95;
+    (covers(view_bounds.size.width, window_bounds.size.width)
+        && covers(view_bounds.size.height, window_bounds.size.height))
+        || (covers(view_bounds.size.width, window_bounds.size.height)
+            && covers(view_bounds.size.height, window_bounds.size.width))
 }

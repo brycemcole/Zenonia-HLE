@@ -14,6 +14,10 @@ public:
   virtual Dynarmic::HaltReason pending_halt_reason() const = 0;
   virtual const Dynarmic::HaltReason &pending_halt_reason_ref() const = 0;
   virtual void clear_pending_halt_reason() = 0;
+  virtual std::uint8_t *portable_direct_memory() const { return nullptr; }
+  virtual std::uint64_t portable_direct_memory_null_segment_size() const {
+    return 0;
+  }
 };
 
 // A deliberately small, JIT-free A32 backend for iOS. It reuses Dynarmic's

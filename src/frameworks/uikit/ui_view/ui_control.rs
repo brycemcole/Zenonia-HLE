@@ -74,6 +74,10 @@ const UIControlStateSelected: UIControlState = 1 << 2;
 #[allow(dead_code)]
 const UIControlStateFocused: UIControlState = 1 << 3;
 
+pub fn has_action_targets(env: &Environment, this: id) -> bool {
+    !env.objc.borrow::<UIControlHostObject>(this).action_targets.is_empty()
+}
+
 fn send_actions(env: &mut Environment, this: id, event: id, control_event: UIControlEvents) {
     log_dbg!(
         "Control event {:?} in control {:?} for event {:?}",
@@ -91,6 +95,15 @@ fn send_actions(env: &mut Environment, this: id, event: id, control_event: UICon
 
     for (target, action) in action_targets {
         assert!(target != nil); // TODO
+        if std::env::var_os("TOUCHHLE_LOG_TOUCH_TARGET").is_some() {
+            echo!(
+                "CONTROL t={:.1} control={:?} event={:#x} action={}",
+                crate::stall::now_ms(),
+                this,
+                control_event,
+                action.as_str(&env.mem)
+            );
+        }
 
         () = msg![env; this sendAction:action to:target forEvent:event];
     }

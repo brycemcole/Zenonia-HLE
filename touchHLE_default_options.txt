@@ -235,7 +235,13 @@ com.konami-europe.silenthillescape: --x-tilt-offset=-45
 # Zenonia 3
 # The public release targets macOS, where Apple's native OpenGL ES library is
 # unavailable. Use touchHLE's GLES1-on-desktop-GL2 compatibility backend.
+# Note that per-app options in this file are applied AFTER the launcher's
+# command-line arguments, so a --gles1= value here overrides the launcher.
+# The iOS build therefore strips this backend selection at build time (see the
+# "Select iOS GLES backend" build phase) instead of relying on argument order:
+# on iOS and the Simulator, Apple's native OpenGL ES 1.1 is available and
+# GLES1-on-desktop-GL2 aborts with "gl function was not loaded".
 # Keep composition enabled: the experimental direct-present path can
 # misclassify this menu as gameplay and leave the last menu frame onscreen
 # while Continue or Options runs behind it.
-com.gamevil.zenonia3: --landscape-left --gles1=gles1_on_gl2 --force-composition --print-fps --zenonia-keyboard-controls
+com.gamevil.zenonia3: --landscape-left --gles1=gles1_on_gl2 --print-fps --zenonia-keyboard-controls

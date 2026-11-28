@@ -658,6 +658,16 @@ impl Dyld {
         }
     }
 
+    pub fn svc_symbol(&self, svc: u32) -> &'static str {
+        let svc = svc & !Self::SVC_LAZY_LINK_RET_FLAG;
+        if svc < Self::SVC_LINKED_FUNCTIONS_BASE {
+            return "lazy_link";
+        }
+        self.linked_host_functions
+            .get((svc - Self::SVC_LINKED_FUNCTIONS_BASE) as usize)
+            .map_or("?", |&(symbol, _)| symbol)
+    }
+
     fn do_lazy_link(
         &mut self,
         bins: &[MachO],

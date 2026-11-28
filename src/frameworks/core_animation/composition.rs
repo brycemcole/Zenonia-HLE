@@ -138,7 +138,7 @@ pub fn recomposite_if_necessary(env: &mut Environment, force: bool) -> Option<In
     let fb_width = screen_bounds.size.width as u32 * scale_hack;
     let fb_height = screen_bounds.size.height as u32 * scale_hack;
     let present_frame_args = (
-        env.window().viewport(),
+        env.window().presentation_viewport(),
         env.window().rotation_matrix(),
         env.window().virtual_cursor_visible_at(),
     );

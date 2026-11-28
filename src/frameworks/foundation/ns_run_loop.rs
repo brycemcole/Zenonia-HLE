@@ -463,7 +463,11 @@ pub fn run_run_loop(
         // The compromise used here is that we will wait for a 60th of a second,
         // or until the next scheduled event, whichever is sooner. iPhone OS
         // apps can't do more than 60fps so this should be fine.
-        let limit = Duration::from_millis(1000 / 60);
+        let limit = if crate::options::benchmark_uncapped() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(1000 / 60)
+        };
         env.sleep(sleep_until.map_or(limit, |i| i.duration_since(Instant::now()).min(limit)));
 
         if single_iteration {

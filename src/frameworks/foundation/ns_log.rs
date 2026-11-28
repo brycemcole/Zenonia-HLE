@@ -40,12 +40,21 @@ fn NSLogv(
     );
     if res.starts_with(b"NOT_REACHED") {
         static NOT_REACHED_LOGS: AtomicUsize = AtomicUsize::new(0);
-        if NOT_REACHED_LOGS.fetch_add(1, Ordering::Relaxed) < 12 {
+        let count = NOT_REACHED_LOGS.fetch_add(1, Ordering::Relaxed);
+        if count < 12 {
             echo!(
                 "Z3PC NSLog NOT_REACHED pc={:#x} lr={:#x}",
                 env.cpu.regs()[Cpu::PC],
                 env.cpu.regs()[Cpu::LR],
             );
+        }
+        // Zenonia emits this thousands of times per session and each
+        // synchronous log write stalls the guest thread.
+        if count >= 12 {
+            if (count + 1) % 1024 == 0 {
+                echo!("NSLog: suppressed {} repeated NOT_REACHED messages", count + 1);
+            }
+            return;
         }
     }
     // TODO: Should we include a timestamp, like the real NSLog?

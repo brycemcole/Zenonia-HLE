@@ -10,6 +10,11 @@ license = "MPL-2.0"
 authors = ["touchHLE project contributors"]
 homepage = "https://touchhle.org/"
 
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+
 [package]
 name = "touchHLE"
 version = { workspace = true }
@@ -19,8 +24,7 @@ authors = { workspace = true }
 homepage = { workspace = true }
 
 [lib]
-# https://users.rust-lang.org/t/making-both-binary-and-cdylib-from-one-package/29105
-crate-type = ["cdylib", "staticlib", "rlib"]
+crate-type = ["staticlib", "rlib"]
 
 [[bin]]
 name = "touchHLE"

@@ -279,7 +279,37 @@ Type mismatch when sending message {} to {:?}!
                                 }
                             }
                         }
-                        host_imp.call_from_guest(env)
+                        if std::env::var_os("TOUCHHLE_LOG_BUTTON_CALLS").is_some()
+                            && (name == "UIButton"
+                                || name == "UIControl"
+                                || (name == "UIView"
+                                    && matches!(
+                                        selector.as_str(&env.mem),
+                                        "setHidden:" | "removeFromSuperview" | "setAlpha:"
+                                            | "setUserInteractionEnabled:" | "addSubview:"
+                                            | "bringSubviewToFront:" | "setFrame:"
+                                    )))
+                        {
+                            echo!(
+                                "BTNCALL t={:.1} {:?} [{} {}]",
+                                crate::stall::now_ms(),
+                                receiver,
+                                name,
+                                selector.as_str(&env.mem)
+                            );
+                        }
+                        if crate::stall::enabled() {
+                            let label = format!("[{} {}]", name, selector.as_str(&env.mem));
+                            let guest_before = crate::stall::guest_total();
+                            crate::stall::host_enter();
+                            host_imp.call_from_guest(env);
+                            crate::stall::host_exit(
+                                &label,
+                                crate::stall::guest_total().saturating_sub(guest_before),
+                            );
+                        } else {
+                            host_imp.call_from_guest(env)
+                        }
                     }
                     // We can't create a new stack frame, because that would
                     // interfere with pass-through of stack arguments.

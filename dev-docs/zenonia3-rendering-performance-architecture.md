@@ -33,6 +33,47 @@ The practical target should be a stable **30 gameplay FPS** first. A 60 Hz
 compositor cannot make a guest producing about 20 unique frames per second look
 like true 60 FPS.
 
+## 2026-08-12 build-level optimization pass
+
+This pass changed only how the existing interpreter is compiled and dispatched.
+No guest semantics, rendering path, or save handling was modified.
+
+- Added a workspace `[profile.release]` with `lto = "fat"` and
+  `codegen-units = 1`. The tree previously used Cargo defaults, so the
+  interpreter was built as 16 independent codegen units with no cross-crate
+  inlining. The `aarch64-apple-ios` `libtouchHLE.a` went from about 54.7 MB to
+  about 27.0 MB, confirming LTO is active.
+- Raised the `dynarmic_wrapper` C++ translation unit to `-O3` in release
+  builds. `cc` defaults to `-O2`; `-O3` allows the fused native span helpers to
+  inline into the dispatch loop.
+- Rewrote `execute_native_block` in `portable_interpreter.cpp` from a
+  twelve-arm `if`/`else if` chain into a `switch`, so the compiler can emit a
+  jump table instead of a linear sequence of equality tests on the hottest loop
+  in the runtime.
+
+### Corrected assumption: thread QoS
+
+A proposed change to raise the emulation thread's QoS class was investigated
+and rejected as a no-op. SDL's `postFinishLaunch` in
+`vendor/SDL/src/video/uikit/SDL_uikitappdelegate.m` calls `forward_main`
+directly, so `SDL_main`, `Environment::run`, and the whole guest CPU loop
+already execute on the application main thread, which iOS schedules at
+user-interactive QoS. There is no separate emulation thread to promote.
+
+### Verification status
+
+`cargo rustc --release --target aarch64-apple-ios --lib --crate-type staticlib`
+succeeds with `DEVELOPER_DIR` pointed at Xcode-beta and
+`TOUCHHLE_BOOST_INCLUDE=/opt/homebrew/opt/boost/include`. Building the default
+crate types additionally attempts a `cdylib` link that fails on
+`_UIKit_GL_BindCurrentDrawable` and `___chkstk_darwin`; those resolve at final
+app link, so build the staticlib explicitly.
+
+These are compile-level and dispatch-level changes with a plausible but
+**unmeasured** effect. No device FPS comparison has been run for this pass.
+The next step is a matched High-mode calm-scene A/B against the existing
+`saves/benchmarks/high-mode-calm-20260803/` fixture.
+
 ## 2026-08-03 implementation results
 
 The initial optimization pass produced a recoverable benchmark and two

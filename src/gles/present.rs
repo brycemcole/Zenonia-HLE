@@ -76,11 +76,6 @@ pub unsafe fn present_frame(
     for coords in tex_coords.chunks_exact_mut(2) {
         [coords[0], coords[1]] = rotation_matrix.transform([coords[0], coords[1]]);
     }
-    // The old fixed-function texture matrix rotated around (0, 0) and relied
-    // on GL_REPEAT to wrap negative co-ordinates. NPOT textures on GLES 1.1
-    // require CLAMP_TO_EDGE, so normalize the rotated unit square back into
-    // 0...1 instead. This covers all four right-angle device orientations and
-    // the splash-screen Y flip without sampling an incomplete NPOT texture.
     let min_s = tex_coords
         .chunks_exact(2)
         .map(|coords| coords[0])
@@ -95,8 +90,6 @@ pub unsafe fn present_frame(
     }
     gles.EnableClientState(gles11::TEXTURE_COORD_ARRAY);
     gles.TexCoordPointer(2, gles11::FLOAT, 0, tex_coords.as_ptr() as *const GLvoid);
-    gles.MatrixMode(gles11::TEXTURE);
-    gles.LoadIdentity();
     gles.Enable(gles11::TEXTURE_2D);
     gles.DrawArrays(gles11::TRIANGLES, 0, 6);
     // clean this up so we don't need to worry about it in e.g. Core Animation

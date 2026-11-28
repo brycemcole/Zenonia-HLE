@@ -282,6 +282,9 @@ pub const CLASSES: ClassExports = objc_classes! {
 - (())setAffineTransform:(CGAffineTransform)affine_transform {
     let host_object = env.objc.borrow_mut::<CALayerHostObject>(this);
     let old_affine_transform = std::mem::replace(&mut host_object.affine_transform, affine_transform);
+    if std::env::var_os("TOUCHHLE_LOG_TRANSFORMS").is_some() {
+        echo!("TRANSFORM layer {:?} {:?} -> {:?}", this, old_affine_transform, affine_transform);
+    }
     if is_implicit_animation_enabled(env, this) && old_affine_transform != affine_transform {
         log!("TODO: Implicit animation for affineTransform change from {old_affine_transform:?} to {affine_transform:?}");
     }
