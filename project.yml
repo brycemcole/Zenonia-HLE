@@ -1,0 +1,89 @@
+name: Zenonia3Modern
+options:
+  deploymentTarget:
+    iOS: "15.0"
+settings:
+  base:
+    CODE_SIGN_STYLE: Automatic
+targets:
+  Zenonia3Modern:
+    type: application
+    platform: iOS
+    sources:
+      - path: ios-launcher/anchor.m
+      - path: ios-launcher/SceneDelegate.m
+    resources:
+      - path: ios-launcher/Zenonia3.z3pkg
+    postBuildScripts:
+      - name: Embed Zenonia payload
+        script: |
+          cp "${SRCROOT}/ios-launcher/Zenonia3.z3pkg" "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/Zenonia3.z3pkg"
+          cp -R "${SRCROOT}/touchHLE_dylibs" "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/touchHLE_dylibs"
+          cp -R "${SRCROOT}/touchHLE_fonts" "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/touchHLE_fonts"
+          # Per-app options in touchHLE_default_options.txt are applied after
+          # the launcher's command-line arguments, so the macOS-oriented
+          # --gles1=gles1_on_gl2 entry would override the launcher and abort
+          # with "gl function was not loaded" on iOS. Apple ships native
+          # OpenGL ES 1.1 on device and Simulator, so rewrite that one token
+          # to the native backend while copying.
+          sed 's/--gles1=gles1_on_gl2/--gles1=gles1_native/g' \
+            "${SRCROOT}/touchHLE_default_options.txt" \
+            > "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/touchHLE_default_options.txt"
+        inputFiles:
+          - $(SRCROOT)/ios-launcher/Zenonia3.z3pkg
+          - $(SRCROOT)/touchHLE_dylibs
+          - $(SRCROOT)/touchHLE_fonts
+          - $(SRCROOT)/touchHLE_default_options.txt
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/Zenonia3.z3pkg
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/touchHLE_dylibs
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/touchHLE_fonts
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/touchHLE_default_options.txt
+    info:
+      path: ios-launcher/Info.plist
+      properties:
+        CFBundleDisplayName: Zenonia 3
+        CFBundleShortVersionString: "1.8"
+        CFBundleVersion: "9"
+        LSRequiresIPhoneOS: true
+        MinimumOSVersion: "15.0"
+        UIRequiresFullScreen: true
+        UILaunchScreen: {}
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeRight
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleApplication:
+              - UISceneConfigurationName: Default Configuration
+                UISceneDelegateClassName: ZenoniaSceneDelegate
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.zenonia3modern
+        PRODUCT_NAME: Zenonia3Modern
+        TARGETED_DEVICE_FAMILY: "1"
+        ARCHS: arm64
+        VALID_ARCHS: arm64
+        OTHER_LDFLAGS:
+          - -force_load
+          - $(SRCROOT)/target/aarch64-apple-ios/release/libtouchHLE.a
+          - -lc++
+          - -liconv
+          - -lz
+    dependencies:
+      - sdk: AudioToolbox.framework
+      - sdk: AVFoundation.framework
+      - sdk: CoreAudio.framework
+      - sdk: CoreBluetooth.framework
+      - sdk: CoreFoundation.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreHaptics.framework
+      - sdk: CoreMotion.framework
+      - sdk: Foundation.framework
+      - sdk: GameController.framework
+      - sdk: Metal.framework
+      - sdk: OpenGLES.framework
+      - sdk: QuartzCore.framework
+      - sdk: UIKit.framework

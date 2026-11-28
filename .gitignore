@@ -1,0 +1,53 @@
+/target
+/dist
+/vendor/boost
+/touchHLE_sandbox
+/touchHLE_apps
+touchHLE_log.txt
+touchHLE_wallpaper.*
+
+# Android
+
+*.iml
+.gradle
+/local.properties
+.idea/
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+android/app/src/main/jniLibs
+android/app/build
+android/build
+
+# macOS
+
+.DS_Store
+
+# Default developer dump file
+
+DUMP.txt
+
+# Zenonia HLE local development and preservation material
+#
+# The public project contains compatibility code only. Never commit a game
+# package, extracted app, save, signing output, or profiling evidence.
+*.ipa
+*.z3pkg
+*.mobileprovision
+Zenonia3Modern.xcodeproj/
+ios-launcher/Assets.xcassets/
+ios-launcher/GamevilSplash.png
+saves/
+evidence/
+target-jit/
+vendor/rust-sdl2/
+codesign*
+dev-scripts/patch-zenonia3-gameplay.py
+dev-scripts/__pycache__/
+*.pyc
+
+/diagnostics/
+/.shots/
+/candidate.patch
